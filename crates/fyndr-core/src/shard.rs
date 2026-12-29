@@ -1,5 +1,8 @@
 //! One indexed root: a flat, parent-linked arena of entries.
 //!
+//! Memory layout is deliberately compact (24 bytes per entry plus the raw name bytes; names are
+//! matched case-insensitively on the fly instead of keeping a lower-cased copy).
+//!
 //! Invariant: an entry's `parent` index is always lower than its own index, so
 //! forward passes can propagate deletion to descendants and compaction can
 //! remap parents in a single sweep.
@@ -7,7 +10,8 @@
 use crate::timeutil::now_unix;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::cmp::Ordering as Cmp;
+use std::borrow::Cow;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -18,22 +22,23 @@ use std::time::UNIX_EPOCH;
 pub const NO_PARENT: u32 = u32::MAX;
 const DIR: u8 = 1;
 const DEAD: u8 = 2;
+const NO_CHILD: u32 = u32::MAX;
+const EMPTY: u32 = u32::MAX;
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug)]
 struct Entry {
+    size: u64,
     parent: u32,
     name_off: u32,
-    lower_off: u32,
+    /// Unix seconds, clamped to `0..=u32::MAX`.
+    mtime: u32,
     name_len: u16,
-    lower_len: u16,
     flags: u8,
-    size: u64,
-    mtime: i64,
 }
 
-/// Names that are skipped while scanning (compared case-insensitively).
+/// Names that are skipped while scanning (compared ASCII case-insensitively).
 #[derive(Clone, Debug, Default)]
-pub struct Excludes(HashSet<String>);
+pub struct Excludes(Vec<String>);
 
 impl Excludes {
     pub fn new(names: &[String]) -> Self {
@@ -41,8 +46,19 @@ impl Excludes {
     }
 
     pub fn skip(&self, name: &str) -> bool {
-        !self.0.is_empty() && self.0.contains(&name.to_lowercase())
+        if self.0.is_empty() { return false; }
+        if name.is_ascii() {
+            self.0.iter().any(|x| x.eq_ignore_ascii_case(name))
+        } else {
+            self.0.contains(&name.to_lowercase())
+        }
     }
+}
+
+/// Open-addressing table `(parent, name) -> entry id`, rebuilt on demand. 4 bytes per slot.
+#[derive(Debug)]
+struct Lookup {
+    table: Vec<u32>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -50,20 +66,26 @@ pub struct Shard {
     pub root: PathBuf,
     pub scanned_at: i64,
     names: String,
-    lower: String,
     entries: Vec<Entry>,
     dead: usize,
     #[serde(skip)]
-    lookup: Option<HashMap<u64, u32>>,
+    lookup: Option<Lookup>,
 }
 
-struct Node {
-    name: String,
-    is_dir: bool,
-    recurse: bool,
+/// Names and metadata of one directory, children nested. Much cheaper than one allocation per entry.
+struct Batch {
+    names: String,
+    items: Vec<Item>,
+    children: Vec<Batch>,
+}
+
+struct Item {
     size: u64,
-    mtime: i64,
-    children: Vec<Node>,
+    mtime: u32,
+    off: u32,
+    child: u32,
+    len: u16,
+    flags: u8,
 }
 
 static POOL: LazyLock<rayon::ThreadPool> = LazyLock::new(|| {
@@ -94,41 +116,123 @@ fn mtime_of(md: &fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
-fn read_dir_nodes(dir: &Path, ex: &Excludes, progress: &AtomicU64) -> Vec<Node> {
+fn pack_time(t: i64) -> u32 {
+    t.clamp(0, u32::MAX as i64) as u32
+}
+
+fn clamp(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn read_dir_batch(dir: &Path, ex: &Excludes, progress: &AtomicU64) -> Batch {
+    let mut b = Batch { names: String::new(), items: Vec::new(), children: Vec::new() };
     let Ok(rd) = fs::read_dir(dir) else {
-        return Vec::new();
+        return b;
     };
-    let mut nodes = Vec::new();
+    let mut subdirs: Vec<(usize, PathBuf)> = Vec::new();
     for e in rd.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
+        let os = e.file_name();
+        let name = os.to_string_lossy();
         if ex.skip(&name) {
             continue;
         }
         let Ok(md) = e.metadata() else { continue };
         let is_dir = md.is_dir();
-        nodes.push(Node {
-            recurse: is_dir && !is_reparse(&md),
-            is_dir,
+        let recurse = is_dir && !is_reparse(&md);
+        let name = clamp(&name, u16::MAX as usize);
+        let off = b.names.len() as u32;
+        b.names.push_str(name);
+        b.items.push(Item {
             size: if is_dir { 0 } else { md.len() },
-            mtime: mtime_of(&md),
-            name,
-            children: Vec::new(),
+            mtime: pack_time(mtime_of(&md)),
+            off,
+            child: NO_CHILD,
+            len: name.len() as u16,
+            flags: if is_dir { DIR } else { 0 },
         });
+        if recurse {
+            subdirs.push((b.items.len() - 1, e.path()));
+        }
     }
-    progress.fetch_add(nodes.len() as u64, Ordering::Relaxed);
-    nodes.par_iter_mut().filter(|n| n.recurse).for_each(|n| {
-        n.children = read_dir_nodes(&dir.join(&n.name), ex, progress);
-    });
-    nodes
+    b.names.shrink_to_fit();
+    b.items.shrink_to_fit();
+    progress.fetch_add(b.items.len() as u64, Ordering::Relaxed);
+    let kids: Vec<(usize, Batch)> = subdirs
+        .into_par_iter()
+        .map(|(i, p)| (i, read_dir_batch(&p, ex, progress)))
+        .collect();
+    for (n, (i, kid)) in kids.into_iter().enumerate() {
+        b.items[i].child = n as u32;
+        b.children.push(kid);
+    }
+    b
 }
 
-fn key(parent: u32, lower: &str) -> u64 {
+fn hash_name(parent: u32, name: &str) -> usize {
+    let name = folded_key(name);
     let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (parent as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    for b in lower.bytes() {
-        h ^= b as u64;
+    for b in name.bytes() {
+        h ^= if cfg!(windows) { b.to_ascii_lowercase() as u64 } else { b as u64 };
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    h
+    (h ^ (h >> 29)) as usize
+}
+
+fn folded_key(name: &str) -> Cow<'_, str> {
+    if cfg!(windows) && !name.is_ascii() { Cow::Owned(name.to_lowercase()) } else { Cow::Borrowed(name) }
+}
+
+fn same_name(a: &str, b: &str) -> bool {
+    a == b || (cfg!(windows) && (a.eq_ignore_ascii_case(b)
+        || (!(a.is_ascii() && b.is_ascii()) && folded_key(a).eq_ignore_ascii_case(&folded_key(b)))))
+}
+
+#[derive(Deserialize)]
+struct LegacyEntry {
+    parent: u32,
+    name_off: u32,
+    _lower_off: u32,
+    name_len: u16,
+    _lower_len: u16,
+    flags: u8,
+    size: u64,
+    mtime: i64,
+}
+
+pub(crate) fn load_legacy(mut reader: impl io::BufRead) -> anyhow::Result<(Vec<Shard>, Vec<String>)> {
+    let count: u64 = bincode::deserialize_from(&mut reader)?;
+    let mut shards = Vec::new();
+    for _ in 0..count {
+        let root = bincode::deserialize_from(&mut reader)?;
+        let scanned_at = bincode::deserialize_from(&mut reader)?;
+        let names = bincode::deserialize_from(&mut reader)?;
+        let lower_len: u64 = bincode::deserialize_from(&mut reader)?;
+        let skipped = io::copy(&mut io::Read::take(&mut reader, lower_len), &mut io::sink())?;
+        anyhow::ensure!(skipped == lower_len, "truncated legacy name arena");
+        let len: u64 = bincode::deserialize_from(&mut reader)?;
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(usize::try_from(len)?)?;
+        for _ in 0..len {
+            let LegacyEntry { parent, name_off, name_len, flags, size, mtime, .. } =
+                bincode::deserialize_from(&mut reader)?;
+            entries.push(Entry { size, parent, name_off, mtime: pack_time(mtime), name_len, flags });
+        }
+        let dead = bincode::deserialize_from(&mut reader)?;
+        shards.push(Shard { root, scanned_at, names, entries, dead, lookup: None });
+    }
+    Ok((shards, bincode::deserialize_from(reader)?))
+}
+
+/// Case-insensitive (ASCII) ordering without allocating.
+pub fn cmp_ci(a: &str, b: &str) -> Cmp {
+    a.bytes().map(|c| c.to_ascii_lowercase()).cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
 }
 
 fn is_sep(c: char) -> bool {
@@ -137,15 +241,7 @@ fn is_sep(c: char) -> bool {
 
 impl Shard {
     fn new(root: PathBuf) -> Self {
-        Self {
-            root,
-            scanned_at: 0,
-            names: String::new(),
-            lower: String::new(),
-            entries: Vec::new(),
-            dead: 0,
-            lookup: None,
-        }
+        Self { root, scanned_at: 0, names: String::new(), entries: Vec::new(), dead: 0, lookup: None }
     }
 
     /// Scan `root` in parallel. Junctions and symlinks are listed but not followed.
@@ -157,56 +253,54 @@ impl Shard {
                 format!("{} is not a directory", root.display()),
             ));
         }
-        let nodes = POOL.install(|| read_dir_nodes(root, ex, progress));
+        let batch = POOL.install(|| read_dir_batch(root, ex, progress));
         let mut shard = Shard::new(root.to_path_buf());
-        let rid = shard.push(NO_PARENT, &root.to_string_lossy(), true, 0, mtime_of(&md));
-        shard.attach(rid, nodes);
+        let rid = shard.push(NO_PARENT, &root.to_string_lossy(), true, 0, pack_time(mtime_of(&md)));
+        shard.attach(rid, batch);
         shard.scanned_at = now_unix();
+        shard.shrink();
         Ok(shard)
     }
 
-    fn attach(&mut self, parent: u32, nodes: Vec<Node>) {
-        let mut stack = vec![(parent, nodes)];
-        while let Some((pid, nodes)) = stack.pop() {
-            for n in nodes {
-                let id = self.push(pid, &n.name, n.is_dir, n.size, n.mtime);
-                if !n.children.is_empty() {
-                    stack.push((id, n.children));
+    /// Release spare capacity (call after bulk loads).
+    pub fn shrink(&mut self) {
+        self.names.shrink_to_fit();
+        self.entries.shrink_to_fit();
+    }
+
+    fn attach(&mut self, parent: u32, batch: Batch) {
+        let mut stack = vec![(parent, batch)];
+        while let Some((pid, b)) = stack.pop() {
+            let mut kids = b.children.into_iter();
+            for it in b.items {
+                let name = &b.names[it.off as usize..it.off as usize + it.len as usize];
+                let id = self.push(pid, name, it.flags & DIR != 0, it.size, it.mtime);
+                if it.child != NO_CHILD {
+                    stack.push((id, kids.next().expect("child batch for directory")));
                 }
             }
         }
     }
 
-    fn push(&mut self, parent: u32, name: &str, is_dir: bool, size: u64, mtime: i64) -> u32 {
-        let lower = name.to_lowercase();
-        self.push_raw(parent, name, &lower, is_dir, size, mtime)
-    }
-
-    fn push_raw(
-        &mut self,
-        parent: u32,
-        name: &str,
-        lower: &str,
-        is_dir: bool,
-        size: u64,
-        mtime: i64,
-    ) -> u32 {
-        let off = |s: &String| u32::try_from(s.len()).expect("index name arena exceeds 4 GiB");
+    fn push(&mut self, parent: u32, name: &str, is_dir: bool, size: u64, mtime: u32) -> u32 {
+        let name = clamp(name, u16::MAX as usize);
         let entry = Entry {
-            parent,
-            name_off: off(&self.names),
-            lower_off: off(&self.lower),
-            name_len: u16::try_from(name.len()).unwrap_or(u16::MAX),
-            lower_len: u16::try_from(lower.len()).unwrap_or(u16::MAX),
-            flags: if is_dir { DIR } else { 0 },
             size,
+            parent,
+            name_off: u32::try_from(self.names.len()).expect("index name arena exceeds 4 GiB"),
             mtime,
+            name_len: name.len() as u16,
+            flags: if is_dir { DIR } else { 0 },
         };
-        // Names beyond u16::MAX bytes cannot exist on supported filesystems; clamp defensively on a char boundary.
-        let name = clamp(name, entry.name_len as usize);
-        let lower = clamp(lower, entry.lower_len as usize);
+        if self.lookup.is_some() {
+            if self.names.capacity() - self.names.len() < name.len() {
+                self.names.reserve_exact(name.len().max(self.names.len() / 16));
+            }
+            if self.entries.len() == self.entries.capacity() {
+                self.entries.reserve_exact((self.entries.len() / 16).max(64));
+            }
+        }
         self.names.push_str(name);
-        self.lower.push_str(lower);
         let id = u32::try_from(self.entries.len()).expect("index exceeds u32 entries");
         self.entries.push(entry);
         id
@@ -237,17 +331,12 @@ impl Shard {
     }
 
     pub fn mtime(&self, id: u32) -> i64 {
-        self.entries[id as usize].mtime
+        self.entries[id as usize].mtime as i64
     }
 
     pub fn name(&self, id: u32) -> &str {
         let e = &self.entries[id as usize];
         &self.names[e.name_off as usize..e.name_off as usize + e.name_len as usize]
-    }
-
-    pub fn lower(&self, id: u32) -> &str {
-        let e = &self.entries[id as usize];
-        &self.lower[e.lower_off as usize..e.lower_off as usize + e.lower_len as usize]
     }
 
     pub fn path(&self, id: u32) -> PathBuf {
@@ -272,75 +361,79 @@ impl Shard {
         self.path(id).to_string_lossy().into_owned()
     }
 
-    fn root_lower(&self) -> String {
-        self.root
-            .to_string_lossy()
-            .to_lowercase()
-            .trim_end_matches(is_sep)
-            .to_owned()
-    }
-
-    /// Lower-cased components of `path` below the root, or `None` if outside it.
-    fn relative_lower(&self, path: &Path) -> Option<Vec<String>> {
-        let p = path.to_string_lossy().to_lowercase();
-        let r = self.root_lower();
-        let rest = p.strip_prefix(&r)?;
+    /// Components of `path` below the root (original case), or `None` if outside it.
+    fn relative(&self, path: &Path) -> Option<Vec<String>> {
+        let p = path.to_string_lossy();
+        let root = self.root.to_string_lossy();
+        let root = root.trim_end_matches(is_sep);
+        if p.len() < root.len() || !p.is_char_boundary(root.len()) || !p[..root.len()].eq_ignore_ascii_case(root) {
+            return None;
+        }
+        let rest = &p[root.len()..];
         if !rest.is_empty() && !rest.starts_with(is_sep) {
             return None;
         }
-        Some(
-            rest.split(is_sep)
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-                .collect(),
-        )
+        Some(rest.split(is_sep).filter(|s| !s.is_empty()).map(String::from).collect())
     }
 
     pub fn owns(&self, path: &Path) -> bool {
-        self.relative_lower(path).is_some()
+        self.relative(path).is_some()
+    }
+
+    fn slot(&self, table_len: usize, parent: u32, name: &str) -> usize {
+        hash_name(parent, name) & (table_len - 1)
     }
 
     fn ensure_lookup(&mut self) {
         if self.lookup.is_some() {
             return;
         }
-        let mut map = HashMap::with_capacity(self.entries.len());
+        let cap = (self.entries.len() * 2).next_power_of_two().max(1024);
+        let mut table = vec![EMPTY; cap];
         for id in 1..self.entries.len() as u32 {
-            let e = self.entries[id as usize];
-            let mut k = key(e.parent, self.lower(id));
-            while map.contains_key(&k) {
-                k = k.wrapping_add(1);
+            let e = &self.entries[id as usize];
+            let mut s = self.slot(cap, e.parent, self.name(id));
+            while table[s] != EMPTY {
+                s = (s + 1) & (cap - 1);
             }
-            map.insert(k, id);
+            table[s] = id;
         }
-        self.lookup = Some(map);
+        self.lookup = Some(Lookup { table });
     }
 
-    fn find_child(&self, parent: u32, lower: &str) -> Option<u32> {
-        let map = self.lookup.as_ref()?;
-        let mut k = key(parent, lower);
-        while let Some(&id) = map.get(&k) {
-            if self.entries[id as usize].parent == parent && self.lower(id) == lower && self.alive(id) {
+    fn find_child(&self, parent: u32, name: &str) -> Option<u32> {
+        let lk = self.lookup.as_ref()?;
+        let mut s = self.slot(lk.table.len(), parent, name);
+        loop {
+            let id = lk.table[s];
+            if id == EMPTY {
+                return None;
+            }
+            if self.entries[id as usize].parent == parent && self.alive(id) && same_name(self.name(id), name) {
                 return Some(id);
             }
-            k = k.wrapping_add(1);
+            s = (s + 1) & (lk.table.len() - 1);
         }
-        None
     }
 
     fn register(&mut self, id: u32) {
-        let e = self.entries[id as usize];
-        let mut k = key(e.parent, self.lower(id));
-        let map = self.lookup.as_mut().expect("lookup built before register");
-        while map.contains_key(&k) {
-            k = k.wrapping_add(1);
+        let cap = self.lookup.as_ref().map_or(0, |l| l.table.len());
+        if cap == 0 {
+            return;
         }
-        map.insert(k, id);
+        let e = self.entries[id as usize];
+        let mut s = self.slot(cap, e.parent, self.name(id));
+        let lk = self.lookup.as_mut().expect("checked above");
+        while lk.table[s] != EMPTY {
+            s = (s + 1) & (cap - 1);
+        }
+        lk.table[s] = id;
     }
 
     fn mark_dead(&mut self, id: u32) {
         self.entries[id as usize].flags |= DEAD;
         self.dead += 1;
+        if !self.is_dir(id) { return; }
         for i in id as usize + 1..self.entries.len() {
             let p = self.entries[i].parent;
             if self.entries[i].flags & DEAD == 0
@@ -356,7 +449,7 @@ impl Shard {
     /// Bring the index in line with the filesystem for a single changed path.
     /// Returns true if the index changed. Paths whose parent is not indexed are ignored.
     pub fn reconcile(&mut self, path: &Path, ex: &Excludes) -> bool {
-        let Some(rel) = self.relative_lower(path) else {
+        let Some(rel) = self.relative(path) else {
             return false;
         };
         let Some((last, dirs)) = rel.split_last() else {
@@ -391,7 +484,7 @@ impl Shard {
         }
         let is_dir = md.is_dir();
         let size = if is_dir { 0 } else { md.len() };
-        let mtime = mtime_of(&md);
+        let mtime = pack_time(mtime_of(&md));
 
         if let Some(id) = existing {
             if self.is_dir(id) == is_dir {
@@ -404,11 +497,15 @@ impl Shard {
             self.mark_dead(id);
         }
         let id = self.push(parent, &name, is_dir, size, mtime);
-        self.register(id);
+        let first_new = id;
         if is_dir && !is_reparse(&md) {
-            let nodes = read_dir_nodes(path, ex, &AtomicU64::new(0));
-            let first_new = self.entries.len() as u32;
-            self.attach(id, nodes);
+            let batch = POOL.install(|| read_dir_batch(path, ex, &AtomicU64::new(0)));
+            self.attach(id, batch);
+        }
+        if self.lookup.as_ref().is_some_and(|l| self.entries.len() * 10 > l.table.len() * 7) {
+            self.lookup = None;
+            self.ensure_lookup();
+        } else {
             for child in first_new..self.entries.len() as u32 {
                 self.register(child);
             }
@@ -427,6 +524,7 @@ impl Shard {
         }
         let mut fresh = Shard::new(self.root.clone());
         fresh.scanned_at = self.scanned_at;
+        fresh.entries.reserve(self.entries.len() - self.dead);
         let mut remap = vec![NO_PARENT; self.entries.len()];
         for i in 0..self.entries.len() as u32 {
             if !self.alive(i) {
@@ -434,22 +532,11 @@ impl Shard {
             }
             let e = self.entries[i as usize];
             let parent = if e.parent == NO_PARENT { NO_PARENT } else { remap[e.parent as usize] };
-            remap[i as usize] =
-                fresh.push_raw(parent, self.name(i), self.lower(i), e.flags & DIR != 0, e.size, e.mtime);
+            remap[i as usize] = fresh.push(parent, self.name(i), e.flags & DIR != 0, e.size, e.mtime);
         }
+        fresh.shrink();
         *self = fresh;
     }
-}
-
-fn clamp(s: &str, max: usize) -> &str {
-    if s.len() <= max {
-        return s;
-    }
-    let mut end = max;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
 }
 
 #[cfg(test)]
@@ -505,6 +592,10 @@ mod tests {
         assert!(!p.iter().any(|x| x.starts_with("a/") || x == "a"), "{p:?}");
         assert!(p.contains(&"z/b/two.txt".to_string()), "{p:?}");
 
+        // names resolve case-insensitively (Windows semantics)
+        #[cfg(windows)]
+        assert!(!s.reconcile(&root.join("Z/B/TWO.TXT"), &ex), "unchanged file is not a change");
+
         // deleting a file, then compaction preserves the rest with valid parents
         fs::remove_file(root.join("z/one.txt")).unwrap();
         assert!(s.reconcile(&root.join("z/one.txt"), &ex));
@@ -515,5 +606,24 @@ mod tests {
 
         // paths outside the root or with unknown parents are ignored
         assert!(!s.reconcile(&root.join("nope/x.txt"), &ex));
+    }
+
+    #[test]
+    fn many_registrations_survive_table_growth() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut s = scan(root);
+        let ex = Excludes::default();
+        for i in 0..3000 {
+            let p = root.join(format!("f{i}.txt"));
+            fs::write(&p, "x").unwrap();
+            assert!(s.reconcile(&p, &ex));
+        }
+        // every file is still found (no duplicates created on re-reconcile)
+        for i in (0..3000).step_by(97) {
+            let name = if cfg!(windows) { format!("F{i}.TXT") } else { format!("f{i}.txt") };
+            assert!(!s.reconcile(&root.join(name), &ex));
+        }
+        assert_eq!(s.live_count(), 3001);
     }
 }

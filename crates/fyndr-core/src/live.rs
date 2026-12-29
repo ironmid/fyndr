@@ -20,6 +20,7 @@ struct Inner {
     db: RwLock<Database>,
     index_path: PathBuf,
     generation: AtomicU64,
+    layout: AtomicU64,
     scanning: AtomicBool,
     scanned: AtomicU64,
     dirty: AtomicBool,
@@ -43,6 +44,7 @@ impl Live {
             db: RwLock::new(db),
             index_path,
             generation: AtomicU64::new(1),
+            layout: AtomicU64::new(1),
             scanning: AtomicBool::new(false),
             scanned: AtomicU64::new(0),
             dirty: AtomicBool::new(false),
@@ -62,6 +64,13 @@ impl Live {
         self.0.generation.load(Ordering::Relaxed)
     }
 
+    /// Increments whenever previously returned [`EntryRef`](crate::EntryRef)s may point elsewhere
+    /// (a root was rescanned, dropped or compacted). Live updates alone keep refs valid.
+    /// Read it under the same [`read`](Self::read) guard as the search that produced the refs.
+    pub fn layout(&self) -> u64 {
+        self.0.layout.load(Ordering::Relaxed)
+    }
+
     pub fn is_scanning(&self) -> bool {
         self.0.scanning.load(Ordering::Relaxed)
     }
@@ -78,6 +87,12 @@ impl Live {
     fn bump(&self) {
         self.0.generation.fetch_add(1, Ordering::Relaxed);
         self.0.dirty.store(true, Ordering::Relaxed);
+    }
+
+    /// Like [`bump`](Self::bump), for mutations that move entry ids. Call while holding the write guard.
+    fn bump_layout(&self) {
+        self.0.layout.fetch_add(1, Ordering::Relaxed);
+        self.bump();
     }
 
     /// Scan `roots` (blocking), replacing the configured set, then persist.
@@ -112,15 +127,19 @@ impl Live {
             match Shard::scan(root, &ex, &self.0.scanned) {
                 Ok(shard) => {
                     ok_roots.push(root.clone());
-                    self.write().put_shard(shard);
-                    self.bump();
+                    let mut db = self.write();
+                    db.put_shard(shard);
+                    self.bump_layout();
                 }
                 Err(e) => errors.push(format!("{}: {e}", root.display())),
             }
         }
         self.0.scanning.store(false, Ordering::Relaxed);
-        self.write().retain_roots(&ok_roots);
-        self.bump();
+        {
+            let mut db = self.write();
+            db.retain_roots(&ok_roots);
+            self.bump_layout();
+        }
         self.save()?;
         Ok(IndexReport { entries: self.read().entry_count(), errors, elapsed: start.elapsed() })
     }
@@ -200,14 +219,18 @@ fn watch_loop(weak: Weak<Inner>, roots: Vec<PathBuf>) {
                         changed |= shard.reconcile(&p, &ex);
                     }
                 }
+                let mut compacted = false;
                 for shard in db.shards.iter_mut().filter(|s| s.needs_compaction()) {
                     shard.compact();
+                    compacted = true;
+                }
+                if compacted {
+                    live.bump_layout();
+                } else if changed {
+                    live.bump();
                 }
             }
             first_pending = None;
-            if changed {
-                live.bump();
-            }
         }
         if live.0.dirty.load(Ordering::Relaxed) && last_save.elapsed() >= SAVE_INTERVAL {
             let _ = live.save();

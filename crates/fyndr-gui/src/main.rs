@@ -1,9 +1,13 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod explorer;
+mod file_drop;
+#[cfg(windows)]
+mod native_drag;
 mod shell;
 mod table;
 mod theme;
+mod tree;
 
 use eframe::egui::{
     self, Align2, CentralPanel, Color32, Event, FontId, Frame, Id, Key, Margin, MenuBar, Modifiers, Panel,
@@ -13,6 +17,7 @@ use explorer::{Listing, View};
 use fyndr_core::paths::Drive;
 use fyndr_core::{EntryRef, Hit, Live, Query, QueryOpts, SearchOpts, SortKey, paths};
 use shell::Op;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
@@ -67,10 +72,12 @@ struct Req {
 struct Resp {
     seq: u64,
     elapsed: Duration,
-    out: Result<(usize, Vec<EntryRef>), String>,
+    out: Result<(u64, usize, Vec<EntryRef>), String>,
 }
 
 struct Results {
+    /// `Live::layout` the refs belong to; once it moves on they must not be resolved.
+    layout: u64,
     total: usize,
     refs: Vec<EntryRef>,
     elapsed: Duration,
@@ -123,6 +130,7 @@ struct App {
     known: Vec<(&'static str, PathBuf)>,
     show_hidden: bool,
     pc_open: bool,
+    tree: tree::Tree,
     drives_open: bool,
 
     sel: Selection,
@@ -196,7 +204,7 @@ fn spawn_worker(live: Live, ctx: egui::Context, rx: Receiver<Req>, tx: Sender<Re
                     &q,
                     &SearchOpts { limit: MAX_ROWS, offset: 0, sort: req.sort, descending: req.desc },
                 );
-                (r.total, r.refs)
+                (live.layout(), r.total, r.refs)
             });
             if tx.send(Resp { seq: req.seq, elapsed: start.elapsed(), out }).is_err() {
                 return;
@@ -287,6 +295,7 @@ impl App {
             known: explorer::known_folders(),
             show_hidden: false,
             pc_open: true,
+            tree: tree::Tree::default(),
             drives_open: true,
             sel: Selection::default(),
             scroll_to: None,
@@ -344,6 +353,7 @@ impl App {
             }
             View::Folder(path) => {
                 self.list_seq += 1;
+                self.tree.reveal(&path);
                 self.loading = true;
                 self.listing = None;
                 self.rows.clear();
@@ -420,14 +430,22 @@ impl App {
 
     fn current_hit(&self, i: usize) -> Option<Hit> {
         if self.searching() {
-            let r = *self.results.as_ref()?.refs.get(i)?;
-            self.live.read().hit(r)
+            let results = self.results.as_ref()?;
+            let db = self.live.read();
+            if results.layout != self.live.layout() { return None; }
+            db.hit(*results.refs.get(i)?)
         } else {
             self.rows.get(i).cloned()
         }
     }
 
     fn selected_hits(&self) -> Vec<Hit> {
+        if self.searching() {
+            let Some(results) = &self.results else { return Vec::new() };
+            let db = self.live.read();
+            if results.layout != self.live.layout() { return Vec::new(); }
+            return self.sel.set.iter().filter_map(|&i| db.hit(*results.refs.get(i)?)).collect();
+        }
         self.sel.set.iter().filter_map(|&i| self.current_hit(i)).collect()
     }
 
@@ -581,12 +599,12 @@ impl App {
                 }
             }
             MenuCmd::GoTo => {
-                if let Some(h) = hits.first() {
-                    if let Some(parent) = Path::new(&h.path).parent() {
-                        let parent = parent.to_path_buf();
-                        self.navigate(View::Folder(parent), ctx);
-                        self.pending_select = Some(PathBuf::from(&h.path));
-                    }
+                if let Some(h) = hits.first()
+                    && let Some(parent) = Path::new(&h.path).parent()
+                {
+                    let parent = parent.to_path_buf();
+                    self.navigate(View::Folder(parent), ctx);
+                    self.pending_select = Some(PathBuf::from(&h.path));
                 }
             }
             MenuCmd::Cut => self.copy_or_cut(true),
@@ -650,6 +668,28 @@ impl App {
             Act::Activate(i) => self.activate(i, ctx),
             Act::ClearSelection => self.sel.clear(),
             Act::Menu(c) => self.menu_cmd(c, ctx),
+            Act::Drop(files, dest) => {
+                let modifiers = ctx.input(|i| i.modifiers);
+                self.drop_files(&files.0, dest, modifiers, ctx);
+            }
+        }
+    }
+
+    fn drop_files(&mut self, files: &[PathBuf], dest: PathBuf, modifiers: Modifiers, ctx: &egui::Context) {
+        if self.rename.is_none() && self.ops_running == 0 {
+            let (op, sources) = file_drop::plan(files, &dest, modifiers);
+            self.run_op(op, sources, Some(dest), false, ctx);
+        }
+    }
+
+    fn receive_files(&mut self, ctx: &egui::Context) {
+        let files = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect::<Vec<_>>());
+        if !files.is_empty() {
+            if let Some(folder) = self.current_folder().map(Path::to_path_buf) {
+                self.drop_files(&files, folder, Modifiers::CTRL, ctx);
+            } else {
+                self.notice = Some("Dosya bırakmak için bir klasör açın.".into());
+            }
         }
     }
 
@@ -681,17 +721,35 @@ impl App {
     }
 
     fn pump(&mut self, ctx: &egui::Context) {
+        self.tree.poll();
         while let Ok(resp) = self.rx.try_recv() {
             if resp.seq != self.seq {
                 continue;
             }
             match resp.out {
-                Ok((total, refs)) => {
-                    self.sel.set.retain(|&i| i < refs.len());
-                    self.results = Some(Results { total, refs, elapsed: resp.elapsed });
+                Ok((layout, total, refs)) => {
+                    match self.results.take() {
+                        // Same layout: refs identify entries, so the selection follows them to their new rows.
+                        Some(old) if old.layout == layout => {
+                            let wanted: HashSet<EntryRef> =
+                                self.sel.rows().filter_map(|i| old.refs.get(i).copied()).collect();
+                            let moved: HashMap<EntryRef, usize> = if wanted.is_empty() {
+                                HashMap::new()
+                            } else {
+                                refs.iter().enumerate().filter(|(_, r)| wanted.contains(r)).map(|(i, &r)| (r, i)).collect()
+                            };
+                            self.sel.remap(|i| old.refs.get(i).and_then(|r| moved.get(r)).copied());
+                        }
+                        _ => self.sel.clear(),
+                    }
+                    self.results = Some(Results { layout, total, refs, elapsed: resp.elapsed });
                     self.error = None;
                 }
-                Err(e) => self.error = Some(e),
+                Err(e) => {
+                    self.sel.clear();
+                    self.results = None;
+                    self.error = Some(e);
+                }
             }
         }
         while let Ok((seq, listing)) = self.list_rx.try_recv() {
@@ -713,6 +771,7 @@ impl App {
             }
             if self.ops_running == 0 {
                 let keep = self.notice.clone();
+                self.tree.refresh();
                 self.load_view(ctx);
                 self.notice = keep;
             }
@@ -725,17 +784,17 @@ impl App {
         }
 
         let key = (self.sort, self.desc, self.show_hidden);
-        if let Some(l) = &self.listing {
-            if key != self.rows_key {
-                self.sel.clear();
-                self.rows = explorer::sorted_rows(l, self.sort, self.desc, self.show_hidden);
-                self.rows_key = key;
-                if let Some(p) = self.pending_select.take() {
-                    let target = p.to_string_lossy().to_lowercase();
-                    if let Some(i) = self.rows.iter().position(|h| h.path.to_lowercase() == target) {
-                        self.sel.single(i);
-                        self.scroll_to = Some(i);
-                    }
+        if let Some(l) = &self.listing
+            && key != self.rows_key
+        {
+            self.sel.clear();
+            self.rows = explorer::sorted_rows(l, self.sort, self.desc, self.show_hidden);
+            self.rows_key = key;
+            if let Some(p) = self.pending_select.take() {
+                let target = p.to_string_lossy().to_lowercase();
+                if let Some(i) = self.rows.iter().position(|h| h.path.to_lowercase() == target) {
+                    self.sel.single(i);
+                    self.scroll_to = Some(i);
                 }
             }
         }
@@ -744,12 +803,14 @@ impl App {
         if sig.0.is_empty() {
             self.results = None;
             self.error = None;
+            if self.sent_sig.is_some() { self.sel.clear(); }
             self.sent_sig = None;
         } else {
             let generation = self.live.generation();
             let changed = self.sent_sig.as_ref() != Some(&sig);
             let stale = generation != self.sent_gen;
             if changed || (stale && self.last_dispatch.elapsed() >= Duration::from_millis(300)) {
+                // A live-update refresh keeps rows and selection until the new results arrive (see `pump`).
                 if changed {
                     self.sel.clear();
                 }
@@ -821,6 +882,7 @@ impl App {
             self.go_up(ctx);
         }
         if f5 {
+            self.tree.refresh();
             self.load_view(ctx);
         }
         if ctrl_l {
@@ -1135,6 +1197,7 @@ impl App {
     fn sidebar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let mut go: Option<View> = None;
         let mut unpin: Option<PathBuf> = None;
+        let mut dropped = None;
         ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
             ui.add_space(6.0);
@@ -1150,6 +1213,9 @@ impl App {
                 let active = self.view == View::Folder(path.clone());
                 let tint = tints[i % tints.len()];
                 let resp = side_row(ui, label, active, 0.0, |p, c| theme::folder_icon(p, c, tint));
+                if let Some(files) = file_drop::target(&resp, ui) {
+                    dropped = Some((files, path.clone()));
+                }
                 if resp.clicked() {
                     go = Some(View::Folder(path.clone()));
                 }
@@ -1179,6 +1245,9 @@ impl App {
                     .unwrap_or_else(|| path.to_string_lossy().into_owned());
                 let active = self.view == View::Folder(path.clone());
                 let resp = side_row(ui, &name, active, 0.0, |p, c| theme::folder_icon(p, c, theme::FOLDER));
+                if let Some(files) = file_drop::target(&resp, ui) {
+                    dropped = Some((files, path.clone()));
+                }
                 if resp.clicked() {
                     go = Some(View::Folder(path.clone()));
                 }
@@ -1213,26 +1282,18 @@ impl App {
             }
             if self.pc_open {
                 for d in &self.drives {
-                    let active = self.view == View::Folder(d.root.clone());
-                    let resp = side_row(ui, &d.display_name(), active, 16.0, |p, c| {
-                        theme::drive_icon(p, Rect::from_center_size(c, vec2(18.0, 18.0)))
-                    });
-                    if resp.clicked() {
-                        go = Some(View::Folder(d.root.clone()));
+                    let current = match &self.view { View::Folder(p) => Some(p.as_path()), View::ThisPc => None };
+                    match self.tree.show(ui, &d.root, &d.display_name(), current, self.show_hidden) {
+                        Some(tree::Action::Navigate(path)) => go = Some(View::Folder(path)),
+                        Some(tree::Action::Drop(files, dest)) => dropped = Some((files, dest)),
+                        None => {}
                     }
-                    resp.context_menu(|ui| {
-                        if ui.button("Aç").clicked() {
-                            go = Some(View::Folder(d.root.clone()));
-                            ui.close();
-                        }
-                        if ui.button("Özellikler").clicked() {
-                            let _ = shell::properties(&d.root);
-                            ui.close();
-                        }
-                    });
                 }
             }
         });
+        if let Some((files, dest)) = dropped {
+            self.apply(Act::Drop(files, dest), ctx);
+        }
         if let Some(p) = unpin {
             self.pins.retain(|x| x != &p);
             explorer::save_pins(&self.pins);
@@ -1249,6 +1310,7 @@ impl App {
             Explorer(PathBuf),
             Props(PathBuf),
             CopyPath(PathBuf),
+            Drop(std::sync::Arc<file_drop::Files>, PathBuf),
         }
         let mut act: Option<D> = None;
         ui.add_space(10.0);
@@ -1284,6 +1346,9 @@ impl App {
                         ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
                         for (i, d) in self.drives.iter().enumerate() {
                             let (rect, resp) = ui.allocate_exact_size(vec2(300.0, 78.0), Sense::click());
+                            if let Some(files) = file_drop::target(&resp, ui) {
+                                act = Some(D::Drop(files, d.root.clone()));
+                            }
                             let selected = self.sel.contains(i);
                             if selected {
                                 ui.painter().rect(rect, 6.0, SELECT, Stroke::new(1.0, ACCENT), egui::StrokeKind::Inside);
@@ -1344,6 +1409,7 @@ impl App {
             Some(D::Explorer(p)) => open_path(&p.to_string_lossy()),
             Some(D::Props(p)) => self.properties(&p),
             Some(D::CopyPath(p)) => ctx.copy_text(p.to_string_lossy().into_owned()),
+            Some(D::Drop(files, dest)) => self.apply(Act::Drop(files, dest), ctx),
             None => {}
         }
     }
@@ -1354,7 +1420,13 @@ impl App {
             let mc = self.menu_ctx(Lay::Search);
             let live = self.live.clone();
             let db = live.read();
-            let Some(results) = self.results.as_ref() else { return };
+            let Some(results) = self.results.as_ref().filter(|r| r.layout == live.layout()) else {
+                if self.error.is_none() {
+                    ui.add_space(30.0);
+                    ui.vertical_centered(|ui| ui.label(RichText::new("Aranıyor…").size(14.0).color(MUTED)));
+                }
+                return;
+            };
             if results.refs.is_empty() {
                 ui.add_space(30.0);
                 ui.vertical_centered(|ui| ui.label(RichText::new("Eşleşme yok").size(14.0).color(MUTED)));
@@ -1371,6 +1443,7 @@ impl App {
                     scroll_state: &mut self.scroll_state,
                     mc: &mc,
                     background_menu: false,
+                    folder: None,
                 },
                 &get,
             );
@@ -1382,7 +1455,7 @@ impl App {
         }
         match self.view.clone() {
             View::ThisPc => self.thispc(ui, ctx),
-            View::Folder(_) => {
+            View::Folder(folder) => {
                 if self.loading {
                     ui.add_space(30.0);
                     ui.vertical_centered(|ui| ui.label(RichText::new("Yükleniyor…").size(14.0).color(MUTED)));
@@ -1410,6 +1483,7 @@ impl App {
                         scroll_state: &mut self.scroll_state,
                         mc: &mc,
                         background_menu: true,
+                        folder: Some(&folder),
                     },
                     &get,
                 );
@@ -1474,10 +1548,10 @@ impl App {
                 } else {
                     ui.label(muted(format!("{} öğe dizinde", fmt_num(self.live.read().entry_count()))));
                 }
-                if self.searching() {
-                    if let Some(r) = &self.results {
-                        ui.label(muted(format!("{:.1} ms ·", r.elapsed.as_secs_f64() * 1000.0)));
-                    }
+                if self.searching()
+                    && let Some(r) = &self.results
+                {
+                    ui.label(muted(format!("{:.1} ms ·", r.elapsed.as_secs_f64() * 1000.0)));
                 }
             });
         });
@@ -1563,6 +1637,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.pump(&ctx);
         self.keys(&ctx);
+        self.receive_files(&ctx);
 
         Panel::top("menu")
             .frame(Frame::new().fill(PANEL).inner_margin(Margin::symmetric(6, 2)))
@@ -1574,8 +1649,9 @@ impl eframe::App for App {
             .frame(Frame::new().fill(PANEL).inner_margin(Margin::symmetric(10, 4)))
             .show(ui, |ui| self.status_bar(ui));
         Panel::left("nav")
-            .exact_size(220.0)
-            .resizable(false)
+            .default_size(220.0)
+            .size_range(180.0..=320.0)
+            .resizable(true)
             .show_separator_line(true)
             .frame(Frame::new().fill(SIDEBAR).inner_margin(Margin::symmetric(4, 4)))
             .show(ui, |ui| self.sidebar(ui, &ctx));
@@ -1583,6 +1659,15 @@ impl eframe::App for App {
             .frame(Frame::new().fill(theme::BG))
             .show(ui, |ui| self.central(ui, &ctx));
 
+        #[cfg(windows)]
+        match native_drag::handoff(&ctx) {
+            Ok(true) => {
+                self.tree.refresh();
+                self.load_view(&ctx);
+            }
+            Ok(false) => {}
+            Err(e) => self.notice = Some(e),
+        }
         self.rename_dialog(&ctx);
 
         if self.show_help {

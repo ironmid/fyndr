@@ -10,6 +10,8 @@ Instant file and folder name search for people and AI agents. One parallel index
 | `fyndr` | CLI with JSON/NDJSON output designed for scripts and agents. |
 | `fyndr mcp` | MCP server (stdio) so Claude Code, Codex, omp, Cursor etc. can search your disks without walking them. |
 
+
+In the desktop app, expand a drive or folder in the left tree to browse its subfolders. Drag a selection onto a folder, drive, or shortcut to move it on the same drive or copy it to another drive. Hold Ctrl to copy or Shift to move. Files dropped from Windows Explorer are copied into the open folder. Dragging a selection outside the window hands it off to Windows.
 Fyndr builds its own index (parallel scan, no admin rights, no separate service) and keeps it current with
 filesystem notifications. Search is a parallel scan over an in-memory arena, so queries over millions of
 entries finish in milliseconds.
@@ -105,7 +107,7 @@ Tools: `search_files` (query, limit, offset, sort, descending, case_sensitive, r
 ## Design notes
 
 - Scan: rayon work-stealing `read_dir` walk; Windows junctions/symlinks are listed, never followed.
-- Storage: one arena per root (`names` + lowercase copy + fixed-size entries linked by parent id).
+- Storage: one name arena and compact parent-linked entries per root. Older indexes are read without retaining their separate lowercase arena.
 - Live updates: `notify` events are debounced, then each changed path is reconciled individually
   (create / modify / delete / rename, including whole subtrees). Buffer overflow triggers a rescan.
 - Defaults skip `$Recycle.Bin` and `System Volume Information`.

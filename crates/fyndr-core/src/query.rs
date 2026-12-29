@@ -56,14 +56,21 @@ pub struct QueryOpts {
 }
 
 enum Pat {
-    Sub(Finder<'static>),
+    /// Substring finder; `true` = case-insensitive (the needle is already lower-cased).
+    Sub(Box<Finder<'static>>, bool),
     Re(Regex),
 }
 
 impl Pat {
     fn is_match(&self, hay: &str) -> bool {
         match self {
-            Pat::Sub(f) => f.find(hay.as_bytes()).is_some(),
+            Pat::Sub(f, false) => f.find(hay.as_bytes()).is_some(),
+            Pat::Sub(f, true) if !hay.is_ascii() => f.find(hay.to_lowercase().as_bytes()).is_some(),
+            Pat::Sub(f, true) => {
+                let needle = f.needle();
+                needle.is_empty() || hay.as_bytes().windows(needle.len())
+                    .any(|part| part.eq_ignore_ascii_case(needle))
+            }
             Pat::Re(r) => r.is_match(hay),
         }
     }
@@ -86,7 +93,7 @@ impl Pred {
             Pred::File | Pred::Dir => 0,
             Pred::Size(..) | Pred::Mtime(..) => 1,
             Pred::Ext(_) => 2,
-            Pred::Name(Pat::Sub(_)) => 3,
+            Pred::Name(Pat::Sub(..)) => 3,
             Pred::Name(Pat::Re(_)) => 4,
             Pred::Path(_) => 5,
             Pred::Not(inner) => inner.cost(),
@@ -96,7 +103,6 @@ impl Pred {
 
 pub struct Query {
     preds: Vec<Pred>,
-    case_sensitive: bool,
 }
 
 fn tokenize(s: &str) -> Vec<String> {
@@ -159,7 +165,7 @@ fn make_pat(s: &str, regex: bool, is_path: bool, cs: bool) -> Result<Pat, QueryE
     if is_path && cfg!(windows) {
         needle = needle.replace('/', "\\");
     }
-    Ok(Pat::Sub(Finder::new(needle.as_bytes()).into_owned()))
+    Ok(Pat::Sub(Box::new(Finder::new(needle.as_bytes()).into_owned()), !cs))
 }
 
 fn parse_size(s: &str) -> Option<u64> {
@@ -297,7 +303,7 @@ impl Query {
             }
         }
         preds.sort_by_key(Pred::cost);
-        Ok(Query { preds, case_sensitive: opts.case_sensitive })
+        Ok(Query { preds })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -318,24 +324,17 @@ impl Query {
                 if s.is_dir(id) {
                     return false;
                 }
-                let lower = s.lower(id);
-                let ext = lower.rfind('.').map_or("", |i| &lower[i + 1..]);
-                list.iter().any(|e| e == ext)
-            }
-            Pred::Name(pat) => {
-                let hay = match pat {
-                    Pat::Sub(_) if !self.case_sensitive => s.lower(id),
-                    _ => s.name(id),
-                };
-                pat.is_match(hay)
-            }
-            Pred::Path(pat) => {
-                let path = s.path_string(id);
-                match pat {
-                    Pat::Sub(_) if !self.case_sensitive => pat.is_match(&path.to_lowercase()),
-                    _ => pat.is_match(&path),
+                let name = s.name(id);
+                let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
+                if ext.is_ascii() {
+                    list.iter().any(|e| e.eq_ignore_ascii_case(ext))
+                } else {
+                    let ext = ext.to_lowercase();
+                    list.contains(&ext)
                 }
             }
+            Pred::Name(pat) => pat.is_match(s.name(id)),
+            Pred::Path(pat) => pat.is_match(&s.path_string(id)),
             Pred::Not(inner) => !self.eval(inner, s, id),
         }
     }

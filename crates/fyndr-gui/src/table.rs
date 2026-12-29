@@ -1,9 +1,12 @@
 //! Result/listing table: columns, header, multi-selection and context menus.
 
+use crate::file_drop::{self, Files};
 use crate::theme::{self, BORDER, HOVER, MUTED, PANEL, SELECT, STRIPE, TEXT};
 use eframe::egui::{self, Align2, Color32, FontId, Modifiers, Rect, ScrollArea, Sense, Stroke, pos2, vec2};
 use fyndr_core::{Hit, SortKey};
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub const ROW_H: f32 = 22.0;
 
@@ -17,7 +20,7 @@ pub fn fmt_num(n: usize) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push('.');
         }
         out.push(c);
@@ -93,6 +96,18 @@ impl Selection {
     pub fn first(&self) -> Option<usize> {
         self.set.iter().next().copied()
     }
+
+    /// Every row the selection refers to (selected, focused, anchor).
+    pub fn rows(&self) -> impl Iterator<Item = usize> + '_ {
+        self.set.iter().copied().chain(self.focus).chain(self.anchor)
+    }
+
+    /// Re-point the selection after the rows were replaced; `map` gives a row's new index.
+    pub fn remap(&mut self, map: impl Fn(usize) -> Option<usize>) {
+        self.set = self.set.iter().filter_map(|&i| map(i)).collect();
+        self.focus = self.focus.and_then(&map);
+        self.anchor = self.anchor.and_then(&map);
+    }
 }
 
 // ---------------------------------------------------------------- actions
@@ -125,6 +140,7 @@ pub enum Act {
     Activate(usize),
     ClearSelection,
     Menu(MenuCmd),
+    Drop(Arc<Files>, PathBuf),
 }
 
 /// What the context menu may offer right now.
@@ -292,14 +308,14 @@ pub fn draw_header(ui: &mut egui::Ui, lay: Lay, sort: &mut SortKey, desc: &mut b
             FontId::proportional(13.0),
             if active { TEXT } else { MUTED },
         );
-        if let Some(key) = key {
-            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                if active {
-                    *desc = !*desc;
-                } else {
-                    *sort = key;
-                    *desc = matches!(key, SortKey::Size | SortKey::Modified);
-                }
+        if let Some(key) = key
+            && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+        {
+            if active {
+                *desc = !*desc;
+            } else {
+                *sort = key;
+                *desc = matches!(key, SortKey::Size | SortKey::Modified);
             }
         }
     }
@@ -318,6 +334,7 @@ pub struct ListArgs<'a> {
     pub mc: &'a MenuCtx,
     /// Folder view only: right-click on empty space opens the "New / Paste" menu.
     pub background_menu: bool,
+    pub folder: Option<&'a Path>,
 }
 
 /// Virtualised row list shared by search results and folder listings.
@@ -356,7 +373,7 @@ pub fn list_ui(ui: &mut egui::Ui, a: ListArgs, get: &dyn Fn(usize) -> Option<Hit
                 ui.allocate_space(vec2(ui.available_width(), ROW_H));
                 continue;
             };
-            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
+            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click_and_drag());
             let selected = a.sel.contains(i);
             let fill = if selected {
                 Some(SELECT)
@@ -392,6 +409,17 @@ pub fn list_ui(ui: &mut egui::Ui, a: ListArgs, get: &dyn Fn(usize) -> Option<Hit
                 clip.text(pos2(x, mid), align, text, FontId::proportional(if ci == 0 { 13.5 } else { 13.0 }), color);
             }
 
+            if resp.drag_started_by(egui::PointerButton::Primary) {
+                let paths = if selected {
+                    a.sel.set.iter().filter_map(|&row| get(row).map(|hit| PathBuf::from(hit.path))).collect()
+                } else {
+                    vec![PathBuf::from(&hit.path)]
+                };
+                resp.dnd_set_drag_payload(Files(paths));
+            }
+            if hit.is_dir && let Some(files) = file_drop::target(&resp, ui) {
+                act = Some(Act::Drop(files, PathBuf::from(&hit.path)));
+            }
             if resp.clicked() {
                 act = Some(Act::Click(i, ui.input(|s| s.modifiers)));
             }
@@ -408,6 +436,9 @@ pub fn list_ui(ui: &mut egui::Ui, a: ListArgs, get: &dyn Fn(usize) -> Option<Hit
             });
         }
     });
+    if act.is_none() && let Some(folder) = a.folder && let Some(files) = file_drop::target(&bg, ui) {
+        act = Some(Act::Drop(files, folder.to_path_buf()));
+    }
     *a.scroll_state = (out.state.clamped_offset().y, out.inner_rect.height());
     act
 }

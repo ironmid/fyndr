@@ -30,6 +30,26 @@ pub struct Listing {
     pub error: Option<String>,
 }
 
+pub fn child_folders(parent: &Path, show_hidden: bool) -> Result<Vec<PathBuf>, String> {
+    let entries = fs::read_dir(parent).map_err(|e| format!("Klasörler okunamadı: {e}"))?;
+    let mut children = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(md) = entry.metadata() else { continue };
+        if !md.is_dir() || (!show_hidden && is_hidden(&entry.file_name().to_string_lossy(), &md)) {
+            continue;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if md.file_attributes() & 0x400 != 0 { continue; }
+        }
+        children.push(entry.path());
+    }
+    // Same order as the folder listing: case-insensitive by name.
+    children.sort_by_cached_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
+    Ok(children)
+}
+
 fn is_hidden(name: &str, md: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {

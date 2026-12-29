@@ -1,7 +1,7 @@
 //! The multi-root index plus search, sorting and on-disk persistence.
 
 use crate::query::Query;
-use crate::shard::Shard;
+use crate::shard::{Shard, cmp_ci};
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -9,7 +9,7 @@ use std::fs;
 use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-const MAGIC: &[u8; 8] = b"FYNDRIX1";
+const MAGIC: &[u8; 8] = b"FYNDRIX2";
 
 #[cfg(windows)]
 pub const DEFAULT_EXCLUDES: &[&str] = &["$Recycle.Bin", "System Volume Information"];
@@ -39,7 +39,8 @@ impl Default for SearchOpts {
     }
 }
 
-/// `(shard index, entry id)`. Only valid until the database is next mutated.
+/// `(shard index, entry id)`. Stays valid across live reconciles (they only append and tombstone);
+/// replacing, dropping or compacting a shard invalidates it (see `Live::layout`).
 pub type EntryRef = (u32, u32);
 
 pub struct SearchResult {
@@ -99,7 +100,7 @@ impl Database {
         let at = |r: EntryRef| &self.shards[r.0 as usize];
         match o.sort {
             SortKey::Name => all.par_sort_unstable_by(|a, b| {
-                at(*a).lower(a.1).cmp(at(*b).lower(b.1)).then(a.cmp(b))
+                cmp_ci(at(*a).name(a.1), at(*b).name(b.1)).then(a.cmp(b))
             }),
             SortKey::Size => all.par_sort_unstable_by(|a, b| {
                 at(*a).size(a.1).cmp(&at(*b).size(b.1)).then(a.cmp(b))
@@ -172,6 +173,10 @@ impl Database {
         let mut r = BufReader::with_capacity(1 << 20, fs::File::open(path)?);
         let mut magic = [0u8; 8];
         std::io::Read::read_exact(&mut r, &mut magic)?;
+        if &magic == b"FYNDRIX1" {
+            let (shards, excludes) = crate::shard::load_legacy(r).context("reading legacy index")?;
+            return Ok(Self { shards, excludes });
+        }
         if &magic != MAGIC {
             bail!("{} is not a fyndr index (or a different version); run `fyndr index`", path.display());
         }
