@@ -1,3 +1,5 @@
+#[cfg(windows)]
+mod console;
 mod mcp;
 mod output;
 
@@ -11,12 +13,15 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-/// Instant file-name search for humans and AI agents.
+/// Instant file-name search for humans and AI agents. Without a command, opens the desktop app.
 #[derive(Parser)]
-#[command(name = "fyndr", version, about)]
+#[command(name = "fyndr", version, args_conflicts_with_subcommands = true)]
 struct Cli {
+    /// Keep the index up to date without a window (used by the logon startup entry).
+    #[arg(long)]
+    background: bool,
     #[command(subcommand)]
-    cmd: Cmd,
+    cmd: Option<Cmd>,
 }
 
 #[derive(Subcommand)]
@@ -97,7 +102,9 @@ fn main() {
 }
 
 fn run() -> Result<()> {
-    match Cli::parse().cmd {
+    let cli = Cli::parse();
+    let Some(cmd) = cli.cmd else { return open_app(cli.background) };
+    match cmd {
         Cmd::Index { paths: roots, exclude } => cmd_index(roots, exclude),
         Cmd::Search(a) => cmd_search(a),
         Cmd::Status { json } => cmd_status(json),
@@ -108,6 +115,17 @@ fn run() -> Result<()> {
         }
         Cmd::Mcp => mcp::run(),
     }
+}
+
+fn open_app(background: bool) -> Result<()> {
+    #[cfg(windows)]
+    if console::detach().context("starting the desktop app")? {
+        return Ok(());
+    }
+    if background {
+        fyndr_gui::run_background();
+    }
+    fyndr_gui::run().map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 fn index_with_progress(live: &Live, roots: Option<Vec<PathBuf>>, excludes: Option<Vec<String>>) -> Result<()> {

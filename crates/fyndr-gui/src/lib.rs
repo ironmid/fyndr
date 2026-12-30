@@ -1,4 +1,4 @@
-#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+//! Fyndr desktop app and background index watcher.
 
 mod explorer;
 mod file_drop;
@@ -1756,21 +1756,20 @@ impl eframe::App for App {
     }
 }
 
-/// `fyndr-gui --background`: no window; builds/refreshes the index and keeps it current.
+/// `fyndr --background`: no window; builds/refreshes the index and keeps it current.
 /// Registered as the logon startup entry so CLI and AI-agent searches stay fresh.
 /// If the GUI already owns the index, this process waits and takes over when the GUI exits.
-fn run_background(live: Live) -> ! {
+pub fn run_background() -> ! {
+    let live = Live::open(paths::index_path());
     live.share(Duration::from_secs(30), Role::Background);
     loop {
         std::thread::sleep(Duration::from_secs(3600));
     }
 }
 
-fn main() -> eframe::Result<()> {
+/// Opens the desktop app; returns when its window closes.
+pub fn run() -> eframe::Result<()> {
     let live = Live::open(paths::index_path());
-    if std::env::args().any(|a| a == "--background") {
-        run_background(live);
-    }
     // The saved index serves searches immediately. The background process normally owns it;
     // otherwise this one watches it and rescans quietly only when it is stale.
     live.share(Duration::from_secs(10), Role::Interactive);

@@ -1407,8 +1407,10 @@ dependencies = [
  "clap",
  "ctrlc",
  "fyndr-core",
+ "fyndr-gui",
  "serde",
  "serde_json",
+ "windows-sys 0.61.2",
  "winresource",
 ]
 
@@ -1439,7 +1441,6 @@ dependencies = [
  "open",
  "windows",
  "windows-sys 0.61.2",
- "winresource",
 ]
 
 [[package]]

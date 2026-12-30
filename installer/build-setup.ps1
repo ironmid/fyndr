@@ -6,12 +6,10 @@ $rel = Join-Path $root 'target\release'
 $dist = Join-Path $root 'dist'
 $stage = Join-Path $env:TEMP 'fyndr-setup-stage'
 
-foreach ($f in 'fyndr.exe', 'fyndr-gui.exe') {
-    if (-not (Test-Path (Join-Path $rel $f))) { throw "Build first: cargo build --release (missing $f)" }
-}
+if (-not (Test-Path (Join-Path $rel 'fyndr.exe'))) { throw 'Build first: cargo build --release (missing fyndr.exe)' }
 Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $stage, $dist | Out-Null
-Copy-Item (Join-Path $rel 'fyndr.exe'), (Join-Path $rel 'fyndr-gui.exe') $stage
+Copy-Item (Join-Path $rel 'fyndr.exe') $stage
 Copy-Item (Join-Path $PSScriptRoot 'install.ps1'), (Join-Path $PSScriptRoot 'uninstall.ps1') $stage
 Copy-Item (Join-Path $root 'skills\fyndr\SKILL.md') $stage
 
@@ -48,5 +46,5 @@ if (-not (Test-Path $target)) { throw 'IExpress did not produce Fyndr-Setup.exe'
 
 $zip = Join-Path $dist 'fyndr-windows-x64.zip'
 Remove-Item $zip -ErrorAction SilentlyContinue
-Compress-Archive -Path (Join-Path $stage 'fyndr.exe'), (Join-Path $stage 'fyndr-gui.exe') -DestinationPath $zip
+Compress-Archive -Path (Join-Path $stage 'fyndr.exe') -DestinationPath $zip
 Get-ChildItem $dist | Select-Object Name, Length

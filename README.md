@@ -2,12 +2,12 @@
 
 # Fyndr
 
-Instant file and folder name search for people and AI agents. One parallel index, three front ends:
+Instant file and folder name search for people and AI agents. One `fyndr.exe`, one parallel index, three front ends:
 
-| Binary | What it is |
+| Command | What it is |
 |---|---|
-| `fyndr-gui` | Desktop app. With an empty search box it is a file manager: drives with usage bars, quick access, address bar, back/forward/up (also mouse side buttons), multi-select, cut/copy/paste shared with Windows Explorer, recycle-bin delete, rename, new folder/file, native Properties dialog, "Open with", hidden-file toggle, pinned folders. Typing searches the whole index instantly (sortable columns, scoped search). The index is rescanned on every launch. |
-| `fyndr` | CLI with JSON/NDJSON output designed for scripts and agents. |
+| `fyndr` | Desktop app. With an empty search box it is a file manager: drives with usage bars, quick access, address bar, back/forward/up (also mouse side buttons), multi-select, cut/copy/paste shared with Windows Explorer, recycle-bin delete, rename, new folder/file, native Properties dialog, "Open with", hidden-file toggle, pinned folders. Typing searches the whole index instantly (sortable columns, scoped search). |
+| `fyndr <command>` | CLI with JSON/NDJSON output designed for scripts and agents (`fyndr --help`). |
 | `fyndr mcp` | MCP server (stdio) so Claude Code, Codex, omp, Cursor etc. can search your disks without walking them. |
 
 
@@ -25,7 +25,7 @@ Download **Fyndr-Setup.exe** from the [latest release](https://github.com/ironba
 - installs to `%LOCALAPPDATA%\Programs\Fyndr`
 - adds `fyndr` to your user `PATH` (open a new terminal afterwards)
 - creates Desktop and Start Menu shortcuts for the GUI
-- adds a logon startup entry named "Fyndr" (`fyndr-gui.exe --background`, no window) that keeps the index fresh; install with `-NoAutostart` or switch it off in Windows "Startup apps"
+- adds a logon startup entry named "Fyndr" (`fyndr.exe --background`, no window) that keeps the index fresh; install with `-NoAutostart` or switch it off in Windows "Startup apps"
 - installs the AI-agent skill (see below) for agents whose skills folder exists (`~/.omp/agent`, `~/.agents`, `~/.claude`)
 
 Uninstall from Windows "Installed apps", or run `%LOCALAPPDATA%\Programs\Fyndr\uninstall.ps1`.
@@ -36,8 +36,7 @@ To build the installer yourself: `cargo build --release` then `powershell -File 
 
 ```powershell
 cargo build --release
-# target\release\fyndr.exe       CLI + MCP
-# target\release\fyndr-gui.exe   desktop app
+# target\release\fyndr.exe   desktop app + CLI + MCP
 ```
 
 ## CLI

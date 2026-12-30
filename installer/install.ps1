@@ -1,5 +1,5 @@
 # Fyndr installer (per-user, no admin needed).
-#   - copies fyndr.exe / fyndr-gui.exe to %LOCALAPPDATA%\Programs\Fyndr
+#   - copies fyndr.exe to %LOCALAPPDATA%\Programs\Fyndr
 #   - adds that folder to the user PATH
 #   - creates Desktop + Start Menu shortcuts
 #   - starts the background index watcher at logon (skip with -NoAutostart)
@@ -24,12 +24,13 @@ Get-Process -Name 'fyndr', 'fyndr-gui' -ErrorAction SilentlyContinue | Stop-Proc
 Start-Sleep -Milliseconds 600
 
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
-foreach ($f in 'fyndr.exe', 'fyndr-gui.exe', 'uninstall.ps1') {
+foreach ($f in 'fyndr.exe', 'uninstall.ps1') {
     Copy-Item -LiteralPath (Find-Source $f) -Destination (Join-Path $dir $f) -Force
 }
-# Older versions started the watcher through wscript.exe + a .vbs; that file is no longer used.
-Remove-Item -LiteralPath (Join-Path $dir 'fyndr-watch.vbs') -Force -ErrorAction SilentlyContinue
-$gui = Join-Path $dir 'fyndr-gui.exe'
+# Older versions had a separate GUI exe and started the watcher through wscript.exe + a .vbs.
+$oldGui = Join-Path $dir 'fyndr-gui.exe'
+Remove-Item -LiteralPath (Join-Path $dir 'fyndr-watch.vbs'), $oldGui -Force -ErrorAction SilentlyContinue
+$exe = Join-Path $dir 'fyndr.exe'
 
 # --- PATH (user scope) ---
 $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
@@ -45,14 +46,23 @@ $res = [UIntPtr]::Zero
 
 # --- Shortcuts ---
 $ws = New-Object -ComObject WScript.Shell
-$gui = Join-Path $dir 'fyndr-gui.exe'
 foreach ($folder in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs'))) {
     $lnk = $ws.CreateShortcut((Join-Path $folder 'Fyndr.lnk'))
-    $lnk.TargetPath = $gui
+    $lnk.TargetPath = $exe
     $lnk.WorkingDirectory = $dir
-    $lnk.IconLocation = "$gui,0"
+    $lnk.IconLocation = "$exe,0"
     $lnk.Description = 'Fyndr - instant file search'
     $lnk.Save()
+}
+# Taskbar pins made with the old GUI exe would point at a missing file.
+$pins = Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar'
+foreach ($pin in Get-ChildItem -Path $pins -Filter '*.lnk' -ErrorAction SilentlyContinue) {
+    $lnk = $ws.CreateShortcut($pin.FullName)
+    if ($lnk.TargetPath -eq $oldGui) {
+        $lnk.TargetPath = $exe
+        $lnk.IconLocation = "$exe,0"
+        $lnk.Save()
+    }
 }
 
 # --- Autostart watcher ---
@@ -60,11 +70,11 @@ $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 if ($NoAutostart) {
     Remove-ItemProperty -Path $run -Name 'Fyndr' -ErrorAction SilentlyContinue
 } else {
-    Set-ItemProperty -Path $run -Name 'Fyndr' -Value "`"$gui`" --background"
+    Set-ItemProperty -Path $run -Name 'Fyndr' -Value "`"$exe`" --background"
 }
 
 # --- Add/Remove Programs entry ---
-$version = (& (Join-Path $dir 'fyndr.exe') --version) -replace '^fyndr\s+', ''
+$version = (& $exe --version) -replace '^fyndr\s+', ''
 $uk = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Fyndr'
 New-Item -Path $uk -Force | Out-Null
 $props = @{
@@ -72,7 +82,7 @@ $props = @{
     DisplayVersion  = $version
     Publisher       = 'ironbabatekkral'
     InstallLocation = $dir
-    DisplayIcon     = $gui
+    DisplayIcon     = $exe
     UninstallString = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$dir\uninstall.ps1`""
 }
 foreach ($k in $props.Keys) { Set-ItemProperty -Path $uk -Name $k -Value $props[$k] }
@@ -100,7 +110,7 @@ if ($skill) {
 
 # --- Start watcher now (builds the index on first run, then keeps it fresh) ---
 if (-not $NoAutostart) {
-    Start-Process -FilePath $gui -ArgumentList '--background'
+    Start-Process -FilePath $exe -ArgumentList '--background' -WindowStyle Hidden
 }
 
 $msg = "Fyndr $version installed to:`n$dir`n`n" +
