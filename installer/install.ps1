@@ -2,10 +2,10 @@
 #   - copies fyndr.exe to %LOCALAPPDATA%\Programs\Fyndr
 #   - adds that folder to the user PATH
 #   - creates Desktop + Start Menu shortcuts
-#   - starts the background index watcher at logon (skip with -NoAutostart)
+#   - keeps the background watcher setting; -Autostart switches it on (default off)
 #   - installs the AI-agent skill for agents whose skills folder exists
 param(
-    [switch]$NoAutostart,
+    [switch]$Autostart,
     [switch]$Quiet
 )
 $ErrorActionPreference = 'Stop'
@@ -67,9 +67,13 @@ foreach ($pin in Get-ChildItem -Path $pins -Filter '*.lnk' -ErrorAction Silently
 
 # --- Autostart watcher ---
 $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-if ($NoAutostart) {
-    Remove-ItemProperty -Path $run -Name 'Fyndr' -ErrorAction SilentlyContinue
-} else {
+$approved = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'
+$state = (Get-ItemProperty -Path $approved -Name 'Fyndr' -ErrorAction SilentlyContinue).Fyndr
+# An odd first byte means the user switched the entry off in Windows "Startup apps".
+$switchedOff = $state -and ($state[0] -band 1)
+$background = $Autostart -or
+    (-not $switchedOff -and $null -ne (Get-ItemProperty -Path $run -Name 'Fyndr' -ErrorAction SilentlyContinue))
+if ($background) {
     Set-ItemProperty -Path $run -Name 'Fyndr' -Value "`"$exe`" --background"
 }
 
@@ -108,15 +112,18 @@ if ($skill) {
     }
 }
 
-# --- Start watcher now (builds the index on first run, then keeps it fresh) ---
-if (-not $NoAutostart) {
+# --- Start the watcher, or just build the first index ---
+$firstIndex = -not (Test-Path (Join-Path $env:LOCALAPPDATA 'fyndr\index.bin'))
+if ($background) {
     Start-Process -FilePath $exe -ArgumentList '--background' -WindowStyle Hidden
+} elseif ($firstIndex) {
+    Start-Process -FilePath $exe -ArgumentList 'index' -WindowStyle Hidden
 }
 
 $msg = "Fyndr $version installed to:`n$dir`n`n" +
     "- Open a NEW terminal and run: fyndr search report`n" +
     "- Desktop shortcut: Fyndr`n" +
-    $(if ($NoAutostart) { '' } else { "- The first index (about 30 s) is being built in the background.`n" }) +
+    $(if ($firstIndex) { "- The first index (about 30 s) is being built in the background.`n" } else { '' }) +
     $(if ($installedSkills.Count) { "- AI skill installed: " + ($installedSkills -join ', ') } else { '' })
 if ($Quiet) {
     Write-Output $msg

@@ -70,6 +70,6 @@ fyndr search "*.log !path:windows" -n 100 --format paths
 - Names and metadata only; file contents are not indexed.
 - Results are capped by `-n`. If `truncated` is true in JSON (or the text output says "... of N matches"), narrow the query or page with `--offset`.
 - Narrow queries beat big limits: add `ext:`, `--files`/`--dirs`, or `path:`.
-- The index is kept fresh by a background watcher. If something that was just created or moved is missing, run `fyndr index` once and retry.
+- The index is kept fresh only while the Fyndr app, its optional background mode or `fyndr mcp` runs. If something recent is missing, run `fyndr index` once and retry.
 - `$Recycle.Bin` and `System Volume Information` are not indexed; junctions and symlinks are listed but not followed.
 - If the command is not found, the installer's PATH change needs a new terminal session; the binary lives in `%LOCALAPPDATA%\Programs\Fyndr\fyndr.exe`.

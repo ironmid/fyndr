@@ -17,7 +17,7 @@ use std::time::Duration;
 #[derive(Parser)]
 #[command(name = "fyndr", version, args_conflicts_with_subcommands = true)]
 struct Cli {
-    /// Keep the index up to date without a window (used by the logon startup entry).
+    /// Keep the index up to date without a window (switch on in the app's settings to run at logon).
     #[arg(long)]
     background: bool,
     #[command(subcommand)]
@@ -123,7 +123,7 @@ fn open_app(background: bool) -> Result<()> {
         return Ok(());
     }
     if background {
-        fyndr_gui::run_background();
+        return fyndr_gui::run_background().context("starting the background watcher");
     }
     fyndr_gui::run().map_err(|e| anyhow::anyhow!("{e}"))
 }

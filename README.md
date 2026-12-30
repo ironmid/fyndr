@@ -25,12 +25,20 @@ Download **Fyndr-Setup.exe** from the [latest release](https://github.com/ironba
 - installs to `%LOCALAPPDATA%\Programs\Fyndr`
 - adds `fyndr` to your user `PATH` (open a new terminal afterwards)
 - creates Desktop and Start Menu shortcuts for the GUI
-- adds a logon startup entry named "Fyndr" (`fyndr.exe --background`, no window) that keeps the index fresh; install with `-NoAutostart` or switch it off in Windows "Startup apps"
+- builds the first index if there is none; nothing keeps running afterwards
 - installs the AI-agent skill (see below) for agents whose skills folder exists (`~/.omp/agent`, `~/.agents`, `~/.claude`)
 
 Uninstall from Windows "Installed apps", or run `%LOCALAPPDATA%\Programs\Fyndr\uninstall.ps1`.
 A portable `fyndr-windows-x64.zip` is also attached to each release.
 To build the installer yourself: `cargo build --release` then `powershell -File installer\build-setup.ps1`.
+
+### Settings
+
+Open **Dosya > Ayarlar** (`Ctrl+,`) in the app:
+
+- **Run in the background and start with Windows** (off by default): keeps the index fresh while the window is closed, so the CLI and AI agents always see new files. While it is off, the app catches up with a low-priority rescan shortly after it opens; for the CLI run `fyndr index`. `install.ps1 -Autostart` switches it on during setup, and updates keep your choice.
+- Reopen the last folder at startup, show hidden and system items.
+- Names to leave out of the index, e.g. `node_modules`.
 
 ## Build
 

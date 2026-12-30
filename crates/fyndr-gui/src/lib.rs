@@ -1,9 +1,12 @@
 //! Fyndr desktop app and background index watcher.
 
+#[cfg(windows)]
+mod autostart;
 mod explorer;
 mod file_drop;
 #[cfg(windows)]
 mod native_drag;
+mod settings;
 mod shell;
 mod table;
 mod theme;
@@ -14,8 +17,10 @@ use eframe::egui::{
     PointerButton, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, pos2, vec2,
 };
 use explorer::{Listing, View};
+use fyndr_core::db::DEFAULT_EXCLUDES;
 use fyndr_core::paths::Drive;
 use fyndr_core::{EntryRef, Hit, Live, Pace, Query, QueryOpts, Role, SearchOpts, SortKey, paths};
+use settings::Settings;
 use shell::Op;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -55,7 +60,8 @@ Klavye
   Ctrl+A             tümünü seç
   Alt+←/→/↑, fare yan tuşları   geri / ileri / yukarı
   Ctrl+L / Ctrl+F    adres çubuğu / arama
-  F5                 yenile";
+  F5                 yenile
+  Ctrl+,             ayarlar";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -95,6 +101,15 @@ struct RenameState {
     error: Option<String>,
 }
 
+/// State of the open settings window.
+struct SettingsUi {
+    #[cfg(windows)]
+    background: bool,
+    /// Extra names to skip, one per line.
+    excludes: String,
+    error: Option<String>,
+}
+
 struct App {
     live: Live,
     tx: Sender<Req>,
@@ -131,7 +146,9 @@ struct App {
     drives_pending: bool,
     pins: Vec<PathBuf>,
     known: Vec<(&'static str, PathBuf)>,
-    show_hidden: bool,
+    settings: Settings,
+    saved_settings: Settings,
+    settings_ui: Option<SettingsUi>,
     pc_open: bool,
     tree: tree::Tree,
     drives_open: bool,
@@ -273,6 +290,11 @@ impl App {
         let (list_tx, list_rx) = channel();
         let (drives_tx, drives_rx) = channel();
         let (op_tx, op_rx) = channel();
+        let settings = Settings::load();
+        let view = match &settings.last_folder {
+            Some(p) if settings.reopen_last && p.is_dir() => View::Folder(p.clone()),
+            _ => View::ThisPc,
+        };
         let mut app = Self {
             live,
             tx,
@@ -290,7 +312,7 @@ impl App {
             sent_sig: None,
             sent_gen: 0,
             last_dispatch: Instant::now(),
-            view: View::ThisPc,
+            view,
             back: Vec::new(),
             fwd: Vec::new(),
             listing: None,
@@ -308,7 +330,9 @@ impl App {
             drives_pending: false,
             pins: explorer::load_pins(),
             known: explorer::known_folders(),
-            show_hidden: false,
+            saved_settings: settings.clone(),
+            settings,
+            settings_ui: None,
             pc_open: true,
             tree: tree::Tree::default(),
             drives_open: true,
@@ -331,6 +355,8 @@ impl App {
             entry_count: Cell::new(0),
         };
         app.load_view(&ctx);
+        // The sidebar tree lists the drives whatever the first view is.
+        app.request_drives(&ctx);
         app
     }
 
@@ -518,7 +544,7 @@ impl App {
             single_is_dir: single.is_some_and(|h| h.is_dir),
             single_pinned: single.is_some_and(|h| self.pins.contains(&PathBuf::from(&h.path))),
             can_paste: self.clip_files && self.current_folder().is_some(),
-            show_hidden: self.show_hidden,
+            show_hidden: self.settings.show_hidden,
         }
     }
 
@@ -682,7 +708,7 @@ impl App {
                 explorer::save_pins(&self.pins);
             }
             MenuCmd::Refresh => self.load_view(ctx),
-            MenuCmd::ToggleHidden => self.show_hidden = !self.show_hidden,
+            MenuCmd::ToggleHidden => self.settings.show_hidden = !self.settings.show_hidden,
         }
     }
 
@@ -799,7 +825,7 @@ impl App {
             if seq == self.list_seq {
                 self.listing = Some(listing);
                 self.loading = false;
-                self.rows_key = (SortKey::Name, false, !self.show_hidden); // force rebuild below
+                self.rows_key = (SortKey::Name, false, !self.settings.show_hidden); // force rebuild below
             }
         }
         while let Ok(d) = self.drives_rx.try_recv() {
@@ -826,12 +852,12 @@ impl App {
             ctx.request_repaint_after(Duration::from_secs(5));
         }
 
-        let key = (self.sort, self.desc, self.show_hidden);
+        let key = (self.sort, self.desc, self.settings.show_hidden);
         if let Some(l) = &self.listing
             && key != self.rows_key
         {
             self.sel.clear();
-            self.rows = explorer::sorted_rows(l, self.sort, self.desc, self.show_hidden);
+            self.rows = explorer::sorted_rows(l, self.sort, self.desc, self.settings.show_hidden);
             self.rows_key = key;
             if let Some(p) = self.pending_select.take() {
                 let target = p.to_string_lossy().to_lowercase();
@@ -905,7 +931,7 @@ impl App {
         let (m_back, m_fwd) = ctx.input(|i| {
             (i.pointer.button_pressed(PointerButton::Extra1), i.pointer.button_pressed(PointerButton::Extra2))
         });
-        let (back, fwd, up, f5, ctrl_l, ctrl_f) = ctx.input_mut(|i| {
+        let (back, fwd, up, f5, ctrl_l, ctrl_f, ctrl_comma) = ctx.input_mut(|i| {
             (
                 i.consume_key(Modifiers::ALT, Key::ArrowLeft),
                 i.consume_key(Modifiers::ALT, Key::ArrowRight),
@@ -913,6 +939,7 @@ impl App {
                 i.consume_key(Modifiers::NONE, Key::F5),
                 i.consume_key(Modifiers::CTRL, Key::L),
                 i.consume_key(Modifiers::CTRL, Key::F),
+                i.consume_key(Modifiers::CTRL, Key::Comma),
             )
         });
         if back || m_back {
@@ -933,6 +960,16 @@ impl App {
         }
         if ctrl_f {
             self.focus_input = true;
+        }
+        if ctrl_comma {
+            self.open_settings();
+        }
+        if self.settings_ui.is_some() {
+            // Keys belong to the window's text field, not to the file list behind it.
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.settings_ui = None;
+            }
+            return;
         }
         if self.rename.is_some() {
             return;
@@ -1080,6 +1117,11 @@ impl App {
                     ui.close();
                 }
                 ui.separator();
+                if ui.add(egui::Button::new("Ayarlar").shortcut_text("Ctrl+,")).clicked() {
+                    self.open_settings();
+                    ui.close();
+                }
+                ui.separator();
                 if ui.button("Çıkış").clicked() {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -1113,7 +1155,7 @@ impl App {
                 }
             });
             ui.menu_button("Görünüm", |ui| {
-                ui.checkbox(&mut self.show_hidden, "Gizli ve sistem öğelerini göster");
+                ui.checkbox(&mut self.settings.show_hidden, "Gizli ve sistem öğelerini göster");
                 if ui.button("Yenile  (F5)").clicked() {
                     self.load_view(ctx);
                     ui.close();
@@ -1326,7 +1368,7 @@ impl App {
             if self.pc_open {
                 for d in &self.drives {
                     let current = match &self.view { View::Folder(p) => Some(p.as_path()), View::ThisPc => None };
-                    match self.tree.show(ui, &d.root, &d.display_name(), current, self.show_hidden) {
+                    match self.tree.show(ui, &d.root, &d.display_name(), current, self.settings.show_hidden) {
                         Some(tree::Action::Navigate(path)) => go = Some(View::Folder(path)),
                         Some(tree::Action::Drop(files, dest)) => dropped = Some((files, dest)),
                         None => {}
@@ -1617,6 +1659,81 @@ impl App {
         });
     }
 
+    fn open_settings(&mut self) {
+        let extra: Vec<String> =
+            self.live.read().excludes.iter().filter(|e| !DEFAULT_EXCLUDES.contains(&e.as_str())).cloned().collect();
+        self.settings_ui = Some(SettingsUi {
+            #[cfg(windows)]
+            background: autostart::enabled(),
+            excludes: extra.join("\n"),
+            error: None,
+        });
+    }
+
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        let Some(s) = self.settings_ui.as_mut() else { return };
+        let heading = |ui: &mut egui::Ui, text: &str| ui.label(RichText::new(text).size(15.0).strong());
+        let hint = |ui: &mut egui::Ui, text: &str| ui.label(RichText::new(text).size(12.0).color(MUTED));
+        let mut open = true;
+        let mut reindex = false;
+        egui::Window::new("Ayarlar")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(460.0)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                heading(ui, "Genel");
+                #[cfg(windows)]
+                {
+                    if ui.checkbox(&mut s.background, "Arka planda çalış ve Windows ile başlat").changed() {
+                        s.error = autostart::set(s.background).err().map(|e| format!("Ayar değiştirilemedi: {e}"));
+                        s.background = autostart::enabled();
+                    }
+                    hint(ui, "Pencere kapalıyken de dizini güncel tutar. Kapalıysa komut satırı ve AI ajanları son kaydedilen dizinde arar.");
+                }
+                ui.checkbox(&mut self.settings.reopen_last, "Açılışta son klasörü aç");
+                ui.checkbox(&mut self.settings.show_hidden, "Gizli ve sistem öğelerini göster");
+                ui.separator();
+
+                heading(ui, "Dizin");
+                if let Some(db) = self.live.try_read() {
+                    self.entry_count.set(db.entry_count());
+                    let when = db.indexed_at().map_or("henüz yok".to_owned(), table::fmt_date);
+                    ui.label(format!("{} öğe, son tam tarama: {when}", fmt_num(self.entry_count.get())));
+                } else {
+                    ui.label(format!("{} öğe", fmt_num(self.entry_count.get())));
+                }
+                ui.label("Dizine alınmayacak adlar (her satıra bir tane):");
+                ui.add(
+                    TextEdit::multiline(&mut s.excludes).desired_rows(4).desired_width(f32::INFINITY).hint_text("node_modules"),
+                );
+                hint(ui, "Değişiklik yeniden taramayla uygulanır.");
+                let scanning = self.live.is_scanning();
+                let label = if scanning { "Taranıyor…" } else { "Uygula ve yeniden tara" };
+                reindex = ui.add_enabled(!scanning, egui::Button::new(label)).clicked();
+                if let Some(e) = &s.error {
+                    ui.label(RichText::new(e).size(12.5).color(ERROR));
+                }
+            });
+        if reindex {
+            let excludes: Vec<String> = DEFAULT_EXCLUDES
+                .iter()
+                .copied()
+                .chain(s.excludes.lines().map(str::trim).filter(|l| !l.is_empty()))
+                .map(str::to_owned)
+                .collect();
+            let live = self.live.clone();
+            std::thread::spawn(move || {
+                let _ = live.index(None, Some(excludes), Pace::Fast);
+            });
+        }
+        if !open {
+            self.settings_ui = None;
+        }
+    }
+
     fn rename_dialog(&mut self, ctx: &egui::Context) {
         let Some(r) = self.rename.as_mut() else { return };
         let mut confirm = false;
@@ -1734,6 +1851,13 @@ impl eframe::App for App {
         }
         self.leftover_external_drop(&ctx);
         self.rename_dialog(&ctx);
+        self.settings_window(&ctx);
+        if self.settings != self.saved_settings {
+            if let Err(e) = self.settings.save() {
+                self.notice = Some(format!("Ayarlar kaydedilemedi: {e}"));
+            }
+            self.saved_settings = self.settings.clone();
+        }
 
         if self.show_help {
             let mut open = true;
@@ -1753,15 +1877,34 @@ impl eframe::App for App {
         if self.live.is_owner() {
             let _ = self.live.save();
         }
+        if self.settings.reopen_last {
+            self.settings.last_folder = match &self.view {
+                View::Folder(p) => Some(p.clone()),
+                View::ThisPc => None,
+            };
+            let _ = self.settings.save();
+        }
     }
 }
 
 /// `fyndr --background`: no window; builds/refreshes the index and keeps it current.
-/// Registered as the logon startup entry so CLI and AI-agent searches stay fresh.
+/// Optional logon startup entry (see the settings window) so CLI and AI-agent searches stay fresh.
 /// If the GUI already owns the index, this process waits and takes over when the GUI exits.
-pub fn run_background() -> ! {
+/// Returns when the setting is switched off, or at once if a watcher already runs.
+pub fn run_background() -> std::io::Result<()> {
+    #[cfg(windows)]
+    let Some(watcher) = autostart::Watcher::claim()? else { return Ok(()) };
     let live = Live::open(paths::index_path());
     live.share(Duration::from_secs(30), Role::Background);
+    #[cfg(windows)]
+    {
+        watcher.wait_for_stop();
+        if live.is_owner() {
+            let _ = live.save();
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
     loop {
         std::thread::sleep(Duration::from_secs(3600));
     }

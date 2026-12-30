@@ -29,6 +29,10 @@ const DISK_POLL: Duration = Duration::from_secs(2);
 /// An index older than this is rescanned (quietly) when a process takes over watching.
 pub const STALE_AFTER: Duration = Duration::from_secs(6 * 3600);
 
+/// Owners save when they stop, so a file older than this was not being watched just before a
+/// takeover and may miss changes. Leaves time for a handover between processes.
+const HANDOVER: Duration = Duration::from_secs(15);
+
 /// Modification time and length of the index file.
 type Stamp = Option<(SystemTime, u64)>;
 
@@ -148,6 +152,11 @@ impl Live {
     /// Empty, or the oldest root was scanned more than [`STALE_AFTER`] ago.
     pub fn is_stale(&self) -> bool {
         self.read().indexed_at().is_none_or(|t| now_unix() - t > STALE_AFTER.as_secs() as i64)
+    }
+
+    /// Nobody kept the saved index current until just now.
+    fn was_unwatched(&self) -> bool {
+        stamp(&self.0.index_path).is_none_or(|(t, _)| t.elapsed().is_ok_and(|age| age > HANDOVER))
     }
 
     fn bump(&self) {
@@ -271,17 +280,16 @@ impl Live {
     /// Stop watching, save, and let another process own the index.
     fn release(&self) {
         self.0.watch_epoch.fetch_add(1, Ordering::Relaxed);
-        if self.0.dirty.load(Ordering::Relaxed) {
-            let _ = self.save();
-        }
+        // Even when nothing changed: the file's age tells the next owner there was no gap.
+        let _ = self.save();
         *lock(&self.0.owner) = None;
     }
 
     /// Watch and save the index in this process unless another process already does; otherwise
     /// follow that one by reloading the saved file, and take over once it exits. A
     /// [`Role::Background`] owner hands over while an interactive process runs. Returns immediately.
-    /// On taking over, an empty index is built at once and a stale one is rescanned quietly after
-    /// `rescan_delay`.
+    /// On taking over, an empty index is built at once; one that is stale or was not being watched
+    /// is rescanned quietly after `rescan_delay`.
     pub fn share(&self, rescan_delay: Duration, role: Role) {
         if role == Role::Interactive
             && let Ok(Some(file)) = self.try_lock_file("ui.lock")
@@ -304,11 +312,12 @@ impl Live {
                             rescan_at = None;
                         }
                     } else if !defer && live.try_own() {
+                        let unwatched = live.was_unwatched();
                         // Pick up the previous owner's final save.
                         live.sync_from_disk();
                         if live.read().shards.is_empty() {
                             let _ = live.index(None, None, Pace::Fast);
-                        } else if live.is_stale() {
+                        } else if unwatched || live.is_stale() {
                             rescan_at = Some(Instant::now() + rescan_delay);
                         }
                         live.watch();
