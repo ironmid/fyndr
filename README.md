@@ -11,7 +11,7 @@ Instant file and folder name search for people and AI agents. One parallel index
 | `fyndr mcp` | MCP server (stdio) so Claude Code, Codex, omp, Cursor etc. can search your disks without walking them. |
 
 
-In the desktop app, expand a drive or folder in the left tree to browse its subfolders. Drag a selection onto a folder, drive, or shortcut to move it on the same drive or copy it to another drive. Hold Ctrl to copy or Shift to move. Files dropped from Windows Explorer are copied into the open folder. Dragging a selection outside the window hands it off to Windows.
+In the desktop app, expand a drive or folder in the left tree to browse its subfolders. Drag a selection onto a folder, drive, or shortcut to move it on the same drive or copy it to another drive. Hold Ctrl to copy or Shift to move. Files dropped from Windows Explorer are copied into the folder or drive under the cursor, or into the open folder. Dragging a selection outside the window hands it off to Windows.
 Fyndr builds its own index (parallel scan, no admin rights, no separate service) and keeps it current with
 filesystem notifications. Search is a parallel scan over an in-memory arena, so queries over millions of
 entries finish in milliseconds.

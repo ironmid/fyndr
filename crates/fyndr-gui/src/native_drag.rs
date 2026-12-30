@@ -78,6 +78,6 @@ pub fn handoff(ctx: &Context) -> Result<bool, String> {
     }
     let Some(files) = DragAndDrop::take_payload::<Files>(ctx) else { return Ok(false) };
     ctx.stop_dragging();
-    if files.0.is_empty() { return Ok(false); }
-    start(hwnd, &files.0).map(|()| true)
+    if files.paths.is_empty() { return Ok(false); }
+    start(hwnd, &files.paths).map(|()| true)
 }

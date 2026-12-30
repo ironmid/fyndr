@@ -343,7 +343,7 @@ impl Query {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shard::{Excludes, Shard};
+    use crate::shard::{Excludes, Pace, Shard};
     use std::fs;
     use std::sync::atomic::AtomicU64;
 
@@ -365,7 +365,7 @@ mod tests {
         fs::write(r.join("proj/src/Main.RS"), vec![0u8; 2048]).unwrap();
         fs::write(r.join("proj/readme.md"), "hi").unwrap();
         fs::write(r.join("proj/İstanbul.txt"), "x").unwrap();
-        let s = Shard::scan(r, &Excludes::default(), &AtomicU64::new(0)).unwrap();
+        let s = Shard::scan(r, &Excludes::default(), &AtomicU64::new(0), Pace::Fast).unwrap();
 
         assert_eq!(hits(&s, "main"), ["Main.RS"]); // case-insensitive
         assert_eq!(hits(&s, "ext:rs"), ["Main.RS"]);

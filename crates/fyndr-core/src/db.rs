@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::{BufReader, BufWriter, Write};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 8] = b"FYNDRIX2";
@@ -154,17 +154,21 @@ impl Database {
         self.shards.retain(|s| roots.contains(&s.root));
     }
 
-    pub fn save(&self, path: &Path) -> Result<()> {
+    /// The on-disk form; write it with [`Self::write_file`] (no lock on the database needed then).
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(MAGIC.len() + bincode::serialized_size(self)? as usize);
+        out.extend_from_slice(MAGIC);
+        bincode::serialize_into(&mut out, self).context("serializing index")?;
+        Ok(out)
+    }
+
+    /// Atomically replace `path` with an [`Self::encode`]d index.
+    pub fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-        {
-            let mut w = BufWriter::new(fs::File::create(&tmp)?);
-            w.write_all(MAGIC)?;
-            bincode::serialize_into(&mut w, self).context("serializing index")?;
-            w.flush()?;
-        }
+        fs::write(&tmp, bytes).context("writing index file")?;
         fs::rename(&tmp, path).context("replacing index file")?;
         Ok(())
     }

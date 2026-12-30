@@ -3,7 +3,7 @@
 use crate::output::result_json;
 use anyhow::Result;
 use fyndr_core::query::SYNTAX;
-use fyndr_core::{Live, Query, QueryOpts, SearchOpts, SortKey, paths};
+use fyndr_core::{Live, Pace, Query, QueryOpts, Role, SearchOpts, SortKey, paths};
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 
@@ -105,7 +105,7 @@ fn call(live: &Live, name: &str, args: &Value) -> Value {
             let roots = args.get("paths").and_then(Value::as_array).map(|a| {
                 a.iter().filter_map(Value::as_str).map(std::path::PathBuf::from).collect::<Vec<_>>()
             });
-            match live.index(roots, None) {
+            match live.index(roots, None, Pace::Fast) {
                 Ok(r) => text_result(
                     &json!({"entries": r.entries, "seconds": r.elapsed.as_secs_f64(), "errors": r.errors}),
                     false,
@@ -143,13 +143,7 @@ fn handle(live: &Live, req: &Value) -> Option<Value> {
 
 pub fn run() -> Result<()> {
     let live = Live::open(paths::index_path());
-    if live.read().shards.is_empty() {
-        let l = live.clone();
-        std::thread::spawn(move || {
-            let _ = l.index(None, None);
-        });
-    }
-    live.watch();
+    live.share(std::time::Duration::from_secs(10), Role::Background);
 
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
@@ -167,6 +161,8 @@ pub fn run() -> Result<()> {
             out.flush()?;
         }
     }
-    let _ = live.save();
+    if live.is_owner() {
+        let _ = live.save();
+    }
     Ok(())
 }

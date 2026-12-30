@@ -4,7 +4,7 @@ mod output;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use fyndr_core::db::DEFAULT_EXCLUDES;
-use fyndr_core::{Database, Live, Query, QueryOpts, SearchOpts, SortKey, paths};
+use fyndr_core::{Database, Live, Pace, Query, QueryOpts, SearchOpts, SortKey, paths};
 use serde_json::json;
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
@@ -122,7 +122,7 @@ fn index_with_progress(live: &Live, roots: Option<Vec<PathBuf>>, excludes: Optio
                 std::thread::sleep(Duration::from_millis(250));
             }
         });
-        let r = live.index(roots, excludes);
+        let r = live.index(roots, excludes, Pace::Fast);
         done.store(true, Ordering::Relaxed);
         r
     })?;

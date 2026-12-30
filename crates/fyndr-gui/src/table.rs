@@ -415,7 +415,7 @@ pub fn list_ui(ui: &mut egui::Ui, a: ListArgs, get: &dyn Fn(usize) -> Option<Hit
                 } else {
                     vec![PathBuf::from(&hit.path)]
                 };
-                resp.dnd_set_drag_payload(Files(paths));
+                resp.dnd_set_drag_payload(Files { paths, external: false });
             }
             if hit.is_dir && let Some(files) = file_drop::target(&resp, ui) {
                 act = Some(Act::Drop(files, PathBuf::from(&hit.path)));
@@ -441,4 +441,139 @@ pub fn list_ui(ui: &mut egui::Ui, a: ListArgs, get: &dyn Fn(usize) -> Option<Hit
     }
     *a.scroll_state = (out.state.clamped_offset().y, out.inner_rect.height());
     act
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hit(path: &str, is_dir: bool) -> Hit {
+        let name = Path::new(path).file_name().unwrap().to_string_lossy().into_owned();
+        Hit { path: path.into(), name, is_dir, size: 0, modified: 0 }
+    }
+
+    /// Drags row 0 (a file) onto row 2 (a folder) through real egui frames.
+    #[test]
+    fn dragging_a_row_onto_a_folder_row_drops_it_there() {
+        let rows = [hit(r"C:\t\a.txt", false), hit(r"C:\t\b.txt", false), hit(r"C:\t\dst", true)];
+        let ctx = egui::Context::default();
+        let (mut sel, mut scroll_to, mut scroll_state) = (Selection::default(), None, (0.0, 0.0));
+        let mc = MenuCtx { lay: Lay::Folder, count: 3, single_is_dir: false, single_pinned: false, can_paste: false, show_hidden: false };
+        let folder = PathBuf::from(r"C:\t");
+        let x = 300.0;
+        let y = |row: usize| ROW_H * row as f32 + ROW_H / 2.0;
+        let press = |down| egui::Event::PointerButton {
+            pos: pos2(x, if down { y(0) } else { y(2) }),
+            button: egui::PointerButton::Primary,
+            pressed: down,
+            modifiers: Modifiers::NONE,
+        };
+        let mut frames: Vec<Vec<egui::Event>> = vec![vec![egui::Event::PointerMoved(pos2(x, y(0)))], vec![press(true)]];
+        for step in 1..=10 {
+            frames.push(vec![egui::Event::PointerMoved(pos2(x, y(0) + (y(2) - y(0)) * step as f32 / 10.0))]);
+        }
+        frames.push(vec![egui::Event::PointerMoved(pos2(x, y(2)))]);
+        frames.push(vec![press(false)]);
+        frames.push(vec![]);
+
+        let mut dropped = None;
+        for (n, events) in frames.into_iter().enumerate() {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 400.0))),
+                time: Some(n as f64 * 0.05),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let args = ListArgs {
+                    count: rows.len(),
+                    lay: Lay::Folder,
+                    sel: &sel,
+                    scroll_to: &mut scroll_to,
+                    scroll_state: &mut scroll_state,
+                    mc: &mc,
+                    background_menu: true,
+                    folder: Some(&folder),
+                };
+                match list_ui(ui, args, &|i| rows.get(i).cloned()) {
+                    Some(Act::Drop(files, dest)) => dropped = Some((files.paths.clone(), dest)),
+                    Some(Act::Click(i, _)) => sel.single(i),
+                    _ => {}
+                }
+            });
+            out.textures_delta.clear();
+        }
+        assert_eq!(dropped, Some((vec![PathBuf::from(r"C:\t\a.txt")], PathBuf::from(r"C:\t\dst"))));
+    }
+
+    #[derive(Debug)]
+    struct Dropped(PathBuf);
+
+    impl egui::DroppedFile for Dropped {
+        fn path(&self) -> &Path {
+            &self.0
+        }
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            Err("unused".into())
+        }
+    }
+
+    /// Drops an Explorer file with the cursor over `row`, the last mouse event having been over
+    /// row 0. The window sits at (100, 50) points on a 200% display.
+    fn explorer_drop(row: usize) -> Option<(Vec<PathBuf>, PathBuf, bool)> {
+        let rows = [hit(r"C:\t\a.txt", false), hit(r"C:\t\b.txt", false), hit(r"C:\t\dst", true)];
+        let ctx = egui::Context::default();
+        let sel = Selection::default();
+        let (mut scroll_to, mut scroll_state) = (None, (0.0, 0.0));
+        let mc = MenuCtx { lay: Lay::Folder, count: 3, single_is_dir: false, single_pinned: false, can_paste: false, show_hidden: false };
+        let folder = PathBuf::from(r"C:\t");
+        let cursor = pos2((100.0 + 300.0) * 2.0, (50.0 + ROW_H * (row as f32 + 0.5)) * 2.0);
+        let mut dropped = None;
+        for n in 0..5 {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 400.0))),
+                time: Some(n as f64 * 0.05),
+                ..Default::default()
+            };
+            let viewport = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+            viewport.native_pixels_per_point = Some(2.0);
+            viewport.inner_rect = Some(Rect::from_min_size(pos2(100.0, 50.0), vec2(800.0, 400.0)));
+            match n {
+                0 => input.events.push(egui::Event::PointerMoved(pos2(300.0, ROW_H / 2.0))),
+                2 => input.hovered_files.push(egui::HoveredFile::default()),
+                3 => input.dropped_files.push(std::sync::Arc::new(Dropped(PathBuf::from(r"D:\x.txt")))),
+                _ => {}
+            }
+            if n == 2 || n == 3 {
+                file_drop::add_pointer(&mut input, cursor, 2.0);
+            }
+            let mut out = ctx.run_ui(input, |ui| {
+                let args = ListArgs {
+                    count: rows.len(),
+                    lay: Lay::Folder,
+                    sel: &sel,
+                    scroll_to: &mut scroll_to,
+                    scroll_state: &mut scroll_state,
+                    mc: &mc,
+                    background_menu: true,
+                    folder: Some(&folder),
+                };
+                if let Some(Act::Drop(files, dest)) = list_ui(ui, args, &|i| rows.get(i).cloned()) {
+                    assert!(dropped.is_none(), "handled twice");
+                    dropped = Some((files.paths.clone(), dest, files.external));
+                }
+            });
+            out.textures_delta.clear();
+        }
+        dropped
+    }
+
+    #[test]
+    fn explorer_drop_goes_to_the_row_under_the_cursor() {
+        let files = vec![PathBuf::from(r"D:\x.txt")];
+        assert_eq!(explorer_drop(2), Some((files.clone(), PathBuf::from(r"C:\t\dst"), true)));
+        // On a file row and on empty space: the open folder.
+        assert_eq!(explorer_drop(1), Some((files.clone(), PathBuf::from(r"C:\t"), true)));
+        assert_eq!(explorer_drop(8), Some((files, PathBuf::from(r"C:\t"), true)));
+    }
 }

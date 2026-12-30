@@ -8,5 +8,6 @@ pub mod shard;
 pub mod timeutil;
 
 pub use db::{Database, EntryRef, Hit, SearchOpts, SearchResult, SortKey};
-pub use live::Live;
+pub use live::{Live, Role};
 pub use query::{Query, QueryError, QueryOpts};
+pub use shard::Pace;

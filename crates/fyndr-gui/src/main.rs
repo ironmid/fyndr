@@ -15,8 +15,9 @@ use eframe::egui::{
 };
 use explorer::{Listing, View};
 use fyndr_core::paths::Drive;
-use fyndr_core::{EntryRef, Hit, Live, Query, QueryOpts, SearchOpts, SortKey, paths};
+use fyndr_core::{EntryRef, Hit, Live, Pace, Query, QueryOpts, Role, SearchOpts, SortKey, paths};
 use shell::Op;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -25,6 +26,8 @@ use table::{Act, Lay, ListArgs, MenuCmd, MenuCtx, ROW_H, Selection, draw_header,
 use theme::{ACCENT, BORDER, ERROR, HOVER, MUTED, PANEL, SELECT, TEXT};
 
 const MAX_ROWS: usize = 200_000;
+/// Search rows remembered for frames in which the index lock is busy.
+const ROW_CACHE: usize = 1024;
 const SIDEBAR: Color32 = Color32::from_rgb(0x1a, 0x1a, 0x1b);
 const SIDE_ACTIVE: Color32 = Color32::from_rgb(0x37, 0x37, 0x3b);
 const HELP: &str = "\
@@ -149,6 +152,18 @@ struct App {
     ops_running: usize,
     rename: Option<RenameState>,
     clip_files: bool,
+    /// Last resolved search rows, drawn while a writer holds the index lock.
+    row_cache: RefCell<HashMap<usize, Hit>>,
+    /// Last known index size, for the same reason.
+    entry_count: Cell<usize>,
+}
+
+fn remember(cache: &RefCell<HashMap<usize, Hit>>, i: usize, hit: &Hit) {
+    let mut c = cache.borrow_mut();
+    if c.len() >= ROW_CACHE {
+        c.clear();
+    }
+    c.insert(i, hit.clone());
 }
 
 fn open_path(path: &str) {
@@ -312,6 +327,8 @@ impl App {
             ops_running: 0,
             rename: None,
             clip_files: false,
+            row_cache: RefCell::new(HashMap::new()),
+            entry_count: Cell::new(0),
         };
         app.load_view(&ctx);
         app
@@ -449,6 +466,26 @@ impl App {
         self.sel.set.iter().filter_map(|&i| self.current_hit(i)).collect()
     }
 
+    /// Row `i` for display: never waits for the index lock, falling back to the last resolved copy.
+    fn peek_hit(&self, i: usize) -> Option<Hit> {
+        if !self.searching() {
+            return self.rows.get(i).cloned();
+        }
+        let results = self.results.as_ref().filter(|r| r.layout == self.live.layout())?;
+        match self.live.try_read() {
+            Some(db) => {
+                let hit = db.hit(*results.refs.get(i)?)?;
+                remember(&self.row_cache, i, &hit);
+                Some(hit)
+            }
+            None => self.row_cache.borrow().get(&i).cloned(),
+        }
+    }
+
+    fn peek_selected_hits(&self) -> Vec<Hit> {
+        self.sel.set.iter().filter_map(|&i| self.peek_hit(i)).collect()
+    }
+
     fn selected_paths(&self) -> Vec<PathBuf> {
         self.selected_hits().into_iter().map(|h| PathBuf::from(h.path)).collect()
     }
@@ -473,7 +510,7 @@ impl App {
     // ------------------------------------------------------------- file operations
 
     fn menu_ctx(&self, lay: Lay) -> MenuCtx {
-        let hits = if self.sel.set.len() == 1 { self.selected_hits() } else { Vec::new() };
+        let hits = if self.sel.set.len() == 1 { self.peek_selected_hits() } else { Vec::new() };
         let single = hits.first();
         MenuCtx {
             lay,
@@ -669,8 +706,9 @@ impl App {
             Act::ClearSelection => self.sel.clear(),
             Act::Menu(c) => self.menu_cmd(c, ctx),
             Act::Drop(files, dest) => {
-                let modifiers = ctx.input(|i| i.modifiers);
-                self.drop_files(&files.0, dest, modifiers, ctx);
+                // Files dragged in from Explorer are always copied, never moved.
+                let modifiers = if files.external { Modifiers::CTRL } else { ctx.input(|i| i.modifiers) };
+                self.drop_files(&files.paths, dest, modifiers, ctx);
             }
         }
     }
@@ -682,14 +720,18 @@ impl App {
         }
     }
 
-    fn receive_files(&mut self, ctx: &egui::Context) {
-        let files = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect::<Vec<_>>());
-        if !files.is_empty() {
-            if let Some(folder) = self.current_folder().map(Path::to_path_buf) {
-                self.drop_files(&files, folder, Modifiers::CTRL, ctx);
-            } else {
-                self.notice = Some("Dosya bırakmak için bir klasör açın.".into());
-            }
+    /// Explorer drop that no folder, drive or background target claimed: copy into the open folder,
+    /// or explain that a destination is needed.
+    fn leftover_external_drop(&mut self, ctx: &egui::Context) {
+        let files: Vec<PathBuf> = ctx.input_mut(|i| {
+            std::mem::take(&mut i.raw.dropped_files).iter().map(|f| f.path().to_path_buf()).collect()
+        });
+        if files.is_empty() {
+            return;
+        }
+        match self.current_folder().map(Path::to_path_buf) {
+            Some(folder) => self.drop_files(&files, folder, Modifiers::CTRL, ctx),
+            None => self.notice = Some("Dosyaları bırakmak için bir klasör açın veya bir klasöre sürükleyin.".into()),
         }
     }
 
@@ -742,6 +784,7 @@ impl App {
                         }
                         _ => self.sel.clear(),
                     }
+                    self.row_cache.get_mut().clear();
                     self.results = Some(Results { layout, total, refs, elapsed: resp.elapsed });
                     self.error = None;
                 }
@@ -849,7 +892,7 @@ impl App {
         }
         let live = self.live.clone();
         std::thread::spawn(move || {
-            let _ = live.index(None, None);
+            let _ = live.index(None, None, Pace::Fast);
         });
     }
 
@@ -1419,7 +1462,11 @@ impl App {
             draw_header(ui, Lay::Search, &mut self.sort, &mut self.desc);
             let mc = self.menu_ctx(Lay::Search);
             let live = self.live.clone();
-            let db = live.read();
+            // Never stall the frame on the index lock: busy → draw remembered rows, retry shortly.
+            let db = live.try_read();
+            if db.is_none() {
+                ctx.request_repaint_after(Duration::from_millis(15));
+            }
             let Some(results) = self.results.as_ref().filter(|r| r.layout == live.layout()) else {
                 if self.error.is_none() {
                     ui.add_space(30.0);
@@ -1432,7 +1479,17 @@ impl App {
                 ui.vertical_centered(|ui| ui.label(RichText::new("Eşleşme yok").size(14.0).color(MUTED)));
                 return;
             }
-            let get = |i: usize| results.refs.get(i).and_then(|r| db.hit(*r));
+            let cache = &self.row_cache;
+            let get = |i: usize| match &db {
+                Some(db) => {
+                    let hit = results.refs.get(i).and_then(|r| db.hit(*r));
+                    if let Some(h) = &hit {
+                        remember(cache, i, h);
+                    }
+                    hit
+                }
+                None => cache.borrow().get(&i).cloned(),
+            };
             let act = list_ui(
                 ui,
                 ListArgs {
@@ -1517,7 +1574,7 @@ impl App {
             };
             let n = self.sel.set.len();
             if n > 1 || (n == 1 && self.view != View::ThisPc) {
-                let hits = if n <= 2000 { self.selected_hits() } else { Vec::new() };
+                let hits = if n <= 2000 { self.peek_selected_hits() } else { Vec::new() };
                 let bytes: u64 = hits.iter().filter(|h| !h.is_dir).map(|h| h.size).sum();
                 left.push_str(&format!(" · {n} öğe seçildi"));
                 if bytes > 0 {
@@ -1529,7 +1586,7 @@ impl App {
                 let detail = if !self.searching() && self.view == View::ThisPc {
                     self.sel.first().and_then(|i| self.drives.get(i)).map(|d| d.root.to_string_lossy().into_owned())
                 } else {
-                    self.sel.first().and_then(|i| self.current_hit(i)).map(|h| h.path)
+                    self.sel.first().and_then(|i| self.peek_hit(i)).map(|h| h.path)
                 };
                 if let Some(d) = detail {
                     ui.label(muted("·".into()));
@@ -1546,7 +1603,10 @@ impl App {
                             .color(ACCENT),
                     );
                 } else {
-                    ui.label(muted(format!("{} öğe dizinde", fmt_num(self.live.read().entry_count()))));
+                    if let Some(db) = self.live.try_read() {
+                        self.entry_count.set(db.entry_count());
+                    }
+                    ui.label(muted(format!("{} öğe dizinde", fmt_num(self.entry_count.get()))));
                 }
                 if self.searching()
                     && let Some(r) = &self.results
@@ -1633,11 +1693,15 @@ impl App {
 }
 
 impl eframe::App for App {
+    #[cfg(windows)]
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        file_drop::track_os_drag(ctx, raw_input);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.pump(&ctx);
         self.keys(&ctx);
-        self.receive_files(&ctx);
 
         Panel::top("menu")
             .frame(Frame::new().fill(PANEL).inner_margin(Margin::symmetric(6, 2)))
@@ -1668,6 +1732,7 @@ impl eframe::App for App {
             Ok(false) => {}
             Err(e) => self.notice = Some(e),
         }
+        self.leftover_external_drop(&ctx);
         self.rename_dialog(&ctx);
 
         if self.show_help {
@@ -1684,17 +1749,18 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
-        let _ = self.live.save();
+        // A follower's copy is the owner's file; saving it again would only race the owner.
+        if self.live.is_owner() {
+            let _ = self.live.save();
+        }
     }
 }
 
 /// `fyndr-gui --background`: no window; builds/refreshes the index and keeps it current.
 /// Registered as the logon startup entry so CLI and AI-agent searches stay fresh.
+/// If the GUI already owns the index, this process waits and takes over when the GUI exits.
 fn run_background(live: Live) -> ! {
-    if live.read().shards.is_empty() {
-        let _ = live.index(None, None);
-    }
-    live.watch();
+    live.share(Duration::from_secs(30), Role::Background);
     loop {
         std::thread::sleep(Duration::from_secs(3600));
     }
@@ -1705,18 +1771,9 @@ fn main() -> eframe::Result<()> {
     if std::env::args().any(|a| a == "--background") {
         run_background(live);
     }
-    // The saved index serves searches immediately; a fresh scan on every launch replaces it root by root.
-    let had_index = !live.read().shards.is_empty();
-    if had_index {
-        live.watch();
-    }
-    let scanner = live.clone();
-    std::thread::spawn(move || {
-        let _ = scanner.index(None, None);
-        if !had_index {
-            scanner.watch();
-        }
-    });
+    // The saved index serves searches immediately. The background process normally owns it;
+    // otherwise this one watches it and rescans quietly only when it is stale.
+    live.share(Duration::from_secs(10), Role::Interactive);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Fyndr")

@@ -61,6 +61,36 @@ struct Lookup {
     table: Vec<u32>,
 }
 
+/// A lookup table built from a shared reference (see [`Shard::build_lookup`]), so the
+/// expensive part can run under a read lock and only [`Shard::install_lookup`] needs a write lock.
+pub struct LookupBuild {
+    shard: u64,
+    len: usize,
+    table: Vec<u32>,
+}
+
+impl LookupBuild {
+    /// [`Shard::id`] of the shard it was built for.
+    pub fn shard(&self) -> u64 {
+        self.shard
+    }
+}
+
+/// How hard a scan may use the machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pace {
+    /// Every core at normal priority (a scan someone is waiting for).
+    Fast,
+    /// Half the cores at background CPU and I/O priority (automatic rescans).
+    Quiet,
+}
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_id() -> u64 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Shard {
     pub root: PathBuf,
@@ -70,6 +100,9 @@ pub struct Shard {
     dead: usize,
     #[serde(skip)]
     lookup: Option<Lookup>,
+    /// Unique per shard instance in this process; a rescan, reload or compaction yields a new one.
+    #[serde(skip, default = "next_id")]
+    id: u64,
 }
 
 /// Names and metadata of one directory, children nested. Much cheaper than one allocation per entry.
@@ -95,6 +128,27 @@ static POOL: LazyLock<rayon::ThreadPool> = LazyLock::new(|| {
         .build()
         .expect("failed to build scan thread pool")
 });
+
+static QUIET_POOL: LazyLock<rayon::ThreadPool> = LazyLock::new(|| {
+    let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).div_ceil(2);
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .stack_size(16 << 20)
+        .thread_name(|i| format!("fyndr-quiet-scan-{i}"))
+        .start_handler(|_| background_priority())
+        .build()
+        .expect("failed to build quiet scan thread pool")
+});
+
+/// Lowers the calling thread's CPU and I/O priority so scans yield to the user's work.
+fn background_priority() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN};
+        // SAFETY: the pseudo handle of the current thread is always valid.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
+    }
+}
 
 fn is_reparse(md: &fs::Metadata) -> bool {
     #[cfg(windows)]
@@ -225,7 +279,7 @@ pub(crate) fn load_legacy(mut reader: impl io::BufRead) -> anyhow::Result<(Vec<S
             entries.push(Entry { size, parent, name_off, mtime: pack_time(mtime), name_len, flags });
         }
         let dead = bincode::deserialize_from(&mut reader)?;
-        shards.push(Shard { root, scanned_at, names, entries, dead, lookup: None });
+        shards.push(Shard { root, scanned_at, names, entries, dead, lookup: None, id: next_id() });
     }
     Ok((shards, bincode::deserialize_from(reader)?))
 }
@@ -241,11 +295,15 @@ fn is_sep(c: char) -> bool {
 
 impl Shard {
     fn new(root: PathBuf) -> Self {
-        Self { root, scanned_at: 0, names: String::new(), entries: Vec::new(), dead: 0, lookup: None }
+        Self { root, scanned_at: 0, names: String::new(), entries: Vec::new(), dead: 0, lookup: None, id: next_id() }
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     /// Scan `root` in parallel. Junctions and symlinks are listed but not followed.
-    pub fn scan(root: &Path, ex: &Excludes, progress: &AtomicU64) -> io::Result<Shard> {
+    pub fn scan(root: &Path, ex: &Excludes, progress: &AtomicU64, pace: Pace) -> io::Result<Shard> {
         let md = fs::metadata(root)?;
         if !md.is_dir() {
             return Err(io::Error::new(
@@ -253,7 +311,11 @@ impl Shard {
                 format!("{} is not a directory", root.display()),
             ));
         }
-        let batch = POOL.install(|| read_dir_batch(root, ex, progress));
+        let pool = match pace {
+            Pace::Fast => &*POOL,
+            Pace::Quiet => &*QUIET_POOL,
+        };
+        let batch = pool.install(|| read_dir_batch(root, ex, progress));
         let mut shard = Shard::new(root.to_path_buf());
         let rid = shard.push(NO_PARENT, &root.to_string_lossy(), true, 0, pack_time(mtime_of(&md)));
         shard.attach(rid, batch);
@@ -384,21 +446,39 @@ impl Shard {
         hash_name(parent, name) & (table_len - 1)
     }
 
-    fn ensure_lookup(&mut self) {
-        if self.lookup.is_some() {
-            return;
-        }
+    pub fn has_lookup(&self) -> bool {
+        self.lookup.is_some()
+    }
+
+    /// Build the `(parent, name)` lookup without mutating the shard.
+    pub fn build_lookup(&self) -> LookupBuild {
         let cap = (self.entries.len() * 2).next_power_of_two().max(1024);
+        let slots: Vec<usize> = (1..self.entries.len() as u32)
+            .into_par_iter()
+            .map(|id| self.slot(cap, self.entries[id as usize].parent, self.name(id)))
+            .collect();
         let mut table = vec![EMPTY; cap];
-        for id in 1..self.entries.len() as u32 {
-            let e = &self.entries[id as usize];
-            let mut s = self.slot(cap, e.parent, self.name(id));
+        for (id, mut s) in (1u32..).zip(slots) {
             while table[s] != EMPTY {
                 s = (s + 1) & (cap - 1);
             }
             table[s] = id;
         }
-        self.lookup = Some(Lookup { table });
+        LookupBuild { shard: self.id, len: self.entries.len(), table }
+    }
+
+    /// Adopt a lookup from [`Self::build_lookup`] if the shard has not changed since.
+    pub fn install_lookup(&mut self, b: LookupBuild) {
+        if self.lookup.is_none() && b.shard == self.id && b.len == self.entries.len() {
+            self.lookup = Some(Lookup { table: b.table });
+        }
+    }
+
+    fn ensure_lookup(&mut self) {
+        if self.lookup.is_none() {
+            let b = self.build_lookup();
+            self.lookup = Some(Lookup { table: b.table });
+        }
     }
 
     fn find_child(&self, parent: u32, name: &str) -> Option<u32> {
@@ -519,9 +599,13 @@ impl Shard {
     }
 
     pub fn compact(&mut self) {
-        if self.dead == 0 {
-            return;
+        if self.dead > 0 {
+            *self = self.compacted();
         }
+    }
+
+    /// A copy without tombstones (a new [`Self::id`]); entry ids change.
+    pub fn compacted(&self) -> Shard {
         let mut fresh = Shard::new(self.root.clone());
         fresh.scanned_at = self.scanned_at;
         fresh.entries.reserve(self.entries.len() - self.dead);
@@ -535,7 +619,7 @@ impl Shard {
             remap[i as usize] = fresh.push(parent, self.name(i), e.flags & DIR != 0, e.size, e.mtime);
         }
         fresh.shrink();
-        *self = fresh;
+        fresh
     }
 }
 
@@ -545,7 +629,7 @@ mod tests {
     use std::fs;
 
     fn scan(dir: &Path) -> Shard {
-        Shard::scan(dir, &Excludes::default(), &AtomicU64::new(0)).unwrap()
+        Shard::scan(dir, &Excludes::default(), &AtomicU64::new(0), Pace::Fast).unwrap()
     }
 
     fn paths(s: &Shard) -> Vec<String> {
