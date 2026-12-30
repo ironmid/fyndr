@@ -6,7 +6,7 @@ members = ["crates/fyndr-core", "crates/fyndr-cli", "crates/fyndr-gui"]
 version = "0.4.0"
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/ironbabatekkral/fyndr"
+repository = "https://github.com/ironmid/fyndr"
 
 [profile.release]
 lto = "thin"

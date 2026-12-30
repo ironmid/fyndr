@@ -84,7 +84,7 @@ New-Item -Path $uk -Force | Out-Null
 $props = @{
     DisplayName     = 'Fyndr'
     DisplayVersion  = $version
-    Publisher       = 'ironbabatekkral'
+    Publisher       = 'ironmid'
     InstallLocation = $dir
     DisplayIcon     = $exe
     UninstallString = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$dir\uninstall.ps1`""

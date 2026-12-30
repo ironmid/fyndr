@@ -20,7 +20,7 @@ entries finish in milliseconds.
 
 ## Install (Windows)
 
-Download **Fyndr-Setup.exe** from the [latest release](https://github.com/ironbabatekkral/fyndr/releases/latest) and run it. No admin rights needed. It:
+Download **Fyndr-Setup.exe** from the [latest release](https://github.com/ironmid/fyndr/releases/latest) and run it. No admin rights needed. It:
 
 - installs to `%LOCALAPPDATA%\Programs\Fyndr`
 - adds `fyndr` to your user `PATH` (open a new terminal afterwards)
